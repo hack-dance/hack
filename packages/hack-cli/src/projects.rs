@@ -4,6 +4,7 @@ pub(crate) mod autostart;
 mod live;
 pub use autostart::{change as change_autostart, list as list_autostart, run as run_autostart};
 mod cache;
+mod candidate;
 mod checkout;
 pub(crate) mod copies;
 mod direct;
@@ -344,10 +345,23 @@ fn observe_inner(
             ));
         }
     };
-    // A pending candidate resolves the caller's global engine before
-    // activating its home. Offline filters never select another checkout.
-    let forced = if settings::pending_candidate() {
-        Some(match selected_engine(None)? {
+    // A named live listing must resolve the exact checkout before
+    // choosing a home. Offline filters never probe the project engine.
+    let pending = settings::pending_candidate();
+    let named = if pending && !status && filter.is_some() && (!observe || cmd.flag("runtime")) {
+        match candidate::Named::select(cmd)? {
+            Ok(choice) => choice,
+            Err(error) => return Some(error.show(json)),
+        }
+    } else {
+        None
+    };
+    let forced = if pending {
+        let choice = match &named {
+            Some(binding) => binding.engine,
+            None => selected_engine(None)?,
+        };
+        Some(match choice {
             Engine::Native => "native",
             Engine::Compose => "compose",
         })
@@ -422,6 +436,11 @@ fn observe_inner(
     };
     let path = global_path.with_file_name("projects.json");
     let original = timings.measure("registry_ms", || registry::read(&path))?;
+    if let Some(binding) = &named
+        && !binding.registered(&original, filter.as_deref()?)
+    {
+        return None;
+    }
     let root = path.parent()?;
     let mut edit = if observe {
         None
@@ -454,6 +473,17 @@ fn observe_inner(
         let hit = request.read(query, listing)?;
         if let Some(exit) = crate::process::interrupted_exit(&signals.status) {
             return Some(Ok(exit));
+        }
+        if named.as_ref().is_some_and(|binding| !binding.current(cmd))
+            || (query.attempted()
+                && engines.environment.is_none()
+                && Engines::read(&global_path, None)?.global != engines.global)
+        {
+            return Some(output::failure(
+                json,
+                "E_CONFIG_INVALID",
+                "The selected project changed during observation. Run the command again.",
+            ));
         }
         if let Some(hit) = hit {
             if let Err(e) = edit.finish(root, &signals.status) {
@@ -634,6 +664,7 @@ fn observe_inner(
         })?;
     }
     if registry::read(&path).as_ref() != Some(&original)
+        || named.as_ref().is_some_and(|binding| !binding.current(cmd))
         || engines.scoped.is_some() && engines.project_choice(&projects) != Some(engines.scoped)
     {
         return Some(output::failure(

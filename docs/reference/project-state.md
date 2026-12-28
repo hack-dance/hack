@@ -74,9 +74,22 @@ Registered native projects remain in the listing. A Compose-format project's
 backend is chosen by the observing process's runtime selection, not persisted
 per project. Without native selection it is observed through Compose and can
 report stopped even if that checkout is running on native elsewhere. Hackd uses
-its own environment, including when started at login; it does not inherit later
-shell selections. Consumers must not interpret a Compose observation as evidence
-about a native run. Persisting backend identity is outside this contract. Authored native markers and
+its own environment, including when started at login.
+
+Before using a daemon reply, `hack projects --json` checks each registered
+row against the engine selected for this invocation. An explicit
+`HACK_RUNTIME_BACKEND` or a preview launcher's selection applies to every
+registered row. Otherwise each checkout's setting takes precedence over the
+global setting. If a row came from another engine, Hack reads the listing
+again directly. Matching rows keep their observed state and show the source
+of the current choice.
+This also applies to `--summary`. For a live `--project` lookup, the preview
+checks the named checkout's settings and existing Compose data before choosing
+a home. If the engine setting or the Compose file used for that choice changes
+while Hack waits for a reply, run the command again. To skip the daemon for one
+read, use `hack projects --json --no-daemon`.
+
+Authored native markers and
 explicit native runtime selection choose the native observer. For authored native projects, an absent runtime
 selection, unavailable/busy provider, changed provider pin or unconfirmed owner
 produces unknown state with `state_reason: "observation-unavailable"`. Raw

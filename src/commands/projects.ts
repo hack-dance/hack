@@ -44,6 +44,7 @@ import {
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { resolveComposeProjectName } from "../lib/compose-project-name.ts";
 import { readComposeProvider } from "../lib/compose-provider.ts";
+import { readGlobalConfig } from "../lib/config.ts";
 import {
   formatStaleEnvSummary,
   inspectNativeInstanceEnvFreshness,
@@ -62,11 +63,15 @@ import {
   findProjectContext,
   findProjectContextAtRoot,
   readProjectConfig,
+  readProjectConfigInDirectory,
   readProjectDevHost,
   resolveProjectRouteBaseHosts,
   resolveWorktreeAutoBranch,
 } from "../lib/project.ts";
-import { ProjectInputSelectionError } from "../lib/project-input-selection.ts";
+import {
+  inspectProjectInputsAtRoot,
+  ProjectInputSelectionError,
+} from "../lib/project-input-selection.ts";
 import { type ProjectMeta, resolveProjectMeta } from "../lib/project-meta.ts";
 import {
   AmbiguousProjectNameError,
@@ -81,6 +86,7 @@ import {
   findOrphanRuntimeProjects,
   type OrphanedRuntimeProject,
 } from "../lib/project-runtime-hygiene.ts";
+import { readNativeProjectSettings } from "../lib/project-settings.ts";
 import type { ProjectView } from "../lib/project-views.ts";
 import {
   buildProjectViews,
@@ -121,9 +127,13 @@ import {
 import {
   activeEngineLabel,
   activeRuntimeEngine,
+  ENGINE_CONFIG_KEY,
   type EngineSelection,
   inspectedProjectRoots,
+  parseRuntimeEngine,
+  type RuntimeEngine,
   runtimeEngineScope,
+  selectRuntimeEngine,
   standardNativeIdentity,
 } from "../lib/runtime-engine.ts";
 import {
@@ -1352,15 +1362,12 @@ async function outputDaemonProjects({
     }
     // Policy changes do not wait for Docker's next cache refresh.
     const registry = await readProjectsRegistry();
-    const selection = namedStandardSelection(filterLabel);
-    if (
-      !(await cachedRegistrationsCurrent(
-        cached.projects,
-        registry.projects,
-        filterLabel,
-        selection
-      ))
-    ) {
+    const matches = await matchingCachedEngines(
+      cached.projects,
+      registry.projects,
+      filterLabel
+    );
+    if (!matches) {
       return false;
     }
     const payload = overlayAutostartPolicy({
@@ -1394,10 +1401,14 @@ async function outputDaemonProjects({
                       lookup,
                     })
                   : undefined;
+              const selection =
+                typeof row.project_id === "string"
+                  ? matches.get(row.project_id)
+                  : undefined;
               return {
                 ...row,
                 // Keep the matching observation and report the caller's choice.
-                ...(selection && typeof row.project_id === "string"
+                ...(selection
                   ? {
                       engine_source: selection.engine_source,
                       engine_reason: selection.engine_reason,
@@ -1450,8 +1461,16 @@ function hasComposeRow(rows: unknown): boolean {
   );
 }
 
-/** A machine default alone says nothing about a cached project. */
-function namedStandardSelection(filter: string | null) {
+/** A launch pin applies to every registered row. A machine default doesn't. */
+function cachedEngineSelection(filter: string | null) {
+  // Candidate activation commits its choice here before the listing runs.
+  // Use the same precedence and source as a fresh project view.
+  const pin = selectRuntimeEngine({
+    environment: process.env.HACK_RUNTIME_BACKEND,
+  });
+  if (pin.engine_source === "environment") {
+    return pin;
+  }
   if (!filter || standardNativeIdentity === undefined) {
     return;
   }
@@ -1465,57 +1484,141 @@ function namedStandardSelection(filter: string | null) {
   }
 }
 
-/** Reject stale registrations and observations made with a different engine. */
-async function cachedRegistrationsCurrent(
+/** Reuse the daemon's observation only for the exact registered checkout. */
+async function matchingCachedEngines(
   rows: unknown,
   projects: readonly RegisteredProject[],
-  filter: string | null,
-  selection: EngineSelection | undefined
-): Promise<boolean> {
+  filter: string | null
+): Promise<ReadonlyMap<string, EngineSelection> | undefined> {
   if (!Array.isArray(rows)) {
-    return false;
+    return;
   }
   const selected = projects.filter(
     (project) =>
       !filter ||
       normalizeProjectName(project.name) === normalizeProjectName(filter)
   );
+  const selection = cachedEngineSelection(filter);
   const inspected = selection && inspectedProjectRoots.get(selection);
   const byId = new Map(selected.map((project) => [project.id, project]));
-  const present = new Map(
-    await Promise.all(
-      selected.map(
-        async (project) =>
-          [project.id, await registeredProjectDirPresent(project)] as const
-      )
-    )
-  );
+  const matches = new Map<string, EngineSelection>();
+  if (byId.size !== selected.length) {
+    return;
+  }
+  const global =
+    selection?.engine_source === "environment"
+      ? undefined
+      : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
   for (const row of rows) {
     if (!isRecord(row) || typeof row.project_id !== "string") {
       continue;
     }
     const project = byId.get(row.project_id);
-    if (
-      !project ||
-      project.repoRoot !== row.repo_root ||
-      present.get(project.id) === (row.status === "missing") ||
-      (inspected && inspected !== resolve(project.repoRoot)) ||
-      (selection && row.engine !== selection.engine)
-    ) {
-      return false;
-    }
-    // Older daemon snapshots can describe an enrolled Direct project
-    // as a stopped Compose project. Refresh its base observation.
-    if (
-      !filter &&
-      row.engine_source === "default" &&
-      (await savedDirectSelection(project))
-    ) {
-      return false;
+    if (!(project && (await sameRegistration(project, row, inspected)))) {
+      return;
     }
     byId.delete(row.project_id);
+    if (row.status === "missing" && row.engine === undefined) {
+      continue;
+    }
+    const choice = await registeredEngine({
+      project,
+      global,
+      missing: row.status === "missing",
+      selection,
+    });
+    if (!(choice && (await sameObservation(row, choice, project, filter)))) {
+      return;
+    }
+    matches.set(row.project_id, choice);
   }
-  return byId.size === 0;
+  return byId.size === 0 ? matches : undefined;
+}
+
+async function sameRegistration(
+  project: RegisteredProject,
+  row: Readonly<Record<string, unknown>>,
+  inspected: string | undefined
+): Promise<boolean> {
+  return (
+    project.repoRoot === row.repo_root &&
+    (row.project_dir === undefined || row.project_dir === project.projectDir) &&
+    (!inspected || inspected === resolve(project.repoRoot)) &&
+    resolve(project.repoRoot, project.projectDirName) ===
+      resolve(project.projectDir) &&
+    (await registeredProjectDirPresent(project)) !== (row.status === "missing")
+  );
+}
+
+async function sameObservation(
+  row: Readonly<Record<string, unknown>>,
+  choice: EngineSelection,
+  project: RegisteredProject,
+  filter: string | null
+): Promise<boolean> {
+  if (
+    row.engine !== choice.engine ||
+    (row.backend === "native" && choice.engine === "compose") ||
+    (row.backend === "compose" && choice.engine === "native")
+  ) {
+    return false;
+  }
+  // A daemon that started with a pin can hide a saved Direct mapping.
+  return (
+    !!filter ||
+    choice.engine_source !== "default" ||
+    !(await savedDirectSelection(project))
+  );
+}
+
+/** Recheck settings at the registered root without probing a second engine. */
+async function registeredEngine(opts: {
+  readonly project: RegisteredProject;
+  readonly global: RuntimeEngine | undefined;
+  readonly missing: boolean;
+  readonly selection: EngineSelection | undefined;
+}): Promise<EngineSelection | undefined> {
+  const { project, global, selection } = opts;
+  if (selection?.engine_source === "environment") {
+    return selection;
+  }
+  if (opts.missing) {
+    return selectRuntimeEngine({ global });
+  }
+  try {
+    const selected = await inspectProjectInputsAtRoot({
+      projectRoot: project.repoRoot,
+    });
+    if (selected.kind === "conflict") {
+      return;
+    }
+    // A registered legacy directory can still carry config without a
+    // Compose file. Use the same directory reader as a fresh project view.
+    const settings =
+      selected.kind === "native"
+        ? await readNativeProjectSettings(selected.nativeFile)
+        : await readProjectConfigInDirectory(project.projectDir);
+    if (settings.parseError) {
+      return;
+    }
+    const current = selectRuntimeEngine({
+      project: parseRuntimeEngine(settings.runtimeEngineSetting),
+      global,
+    });
+    if (!selection) {
+      return current;
+    }
+    // A named standard default is bound to the inspected checkout.
+    // Changes to an explicit setting require a fresh observation.
+    return current.engine_source === selection.engine_source &&
+      (current.engine_source === "default" ||
+        current.engine === selection.engine)
+      ? selection
+      : undefined;
+  } catch {
+    // Let the normal listing describe invalid or inaccessible inputs.
+    return;
+  }
 }
 
 /** Machine intent is fresh even when runtime rows came from an older daemon snapshot. */

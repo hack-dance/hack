@@ -516,6 +516,9 @@ test(
                     {
                       project_id: "my-app-id",
                       repo_root: join(requireRoot(), "my-app-repo"),
+                      engine: "compose",
+                      engine_source: "default",
+                      backend: "compose",
                     },
                   ]
                 : [],

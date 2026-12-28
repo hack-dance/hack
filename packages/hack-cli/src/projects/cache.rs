@@ -28,17 +28,22 @@ fn present(root: &Value, dir: &Value) -> Option<bool> {
     Some(true)
 }
 
-fn overlay(data: &mut Value, registry: &Value, filter: Option<&str>) -> Option<bool> {
+fn overlay(
+    data: &mut Value,
+    request: &Request<'_>,
+    projects: &[super::Project<'_>],
+) -> Option<bool> {
     let mut current = HashMap::new();
-    for (entry, name) in registry::entries(registry) {
-        if filter.is_some() && project::slug(&name).as_deref() != filter {
-            continue;
-        }
-        if current.insert(entry["id"].as_str()?, entry).is_some() {
+    for project in projects {
+        if current
+            .insert(project.row["id"].as_str()?, project)
+            .is_some()
+        {
             return None;
         }
     }
-    let policy = Global::read(registry)?;
+    let reason = request.named_reason(projects)?;
+    let policy = Global::read(request.registry)?;
     data["autostart_global"] = json!(policy);
     let mut provider = false;
     for row in data["projects"].as_array_mut()? {
@@ -46,12 +51,30 @@ fn overlay(data: &mut Value, registry: &Value, filter: Option<&str>) -> Option<b
         let entry = match &row["project_id"] {
             Value::Null if row["kind"] != "registered" => &Value::Null,
             Value::String(id) => {
-                let entry = current.remove(id.as_str())?;
+                let project = current.remove(id.as_str())?;
+                let entry = project.row;
                 if entry["repoRoot"] != row["repo_root"]
+                    || (row.get("project_dir").is_some()
+                        && entry["projectDir"] != row["project_dir"])
                     || present(&entry["repoRoot"], &entry["projectDir"])?
                         == (row["status"] == "missing")
                 {
                     return None;
+                }
+                // A daemon's environment can hide both project and global
+                // choices. Reuse only observations from the same engine.
+                let (engine, source) = request.engines.select(project.checkout.engine);
+                if row["engine"] != engine
+                    || (row["backend"] == "native" && engine == "compose")
+                    || (row["backend"] == "compose" && engine == "native")
+                {
+                    return None;
+                }
+                row["engine_source"] = json!(source);
+                if let Some(reason) = reason {
+                    row["engine_reason"] = json!(reason);
+                } else {
+                    row.as_object_mut()?.remove("engine_reason");
                 }
                 entry
             }
@@ -63,8 +86,11 @@ fn overlay(data: &mut Value, registry: &Value, filter: Option<&str>) -> Option<b
     current.is_empty().then_some(provider)
 }
 
-fn enrich(data: &mut Value, request: &Request<'_>) -> Option<()> {
-    let mut projects = rows(request.registry, request.filter, request.engines)?;
+fn enrich(
+    data: &mut Value,
+    request: &Request<'_>,
+    mut projects: Vec<super::Project<'_>>,
+) -> Option<()> {
     let raw = data["projects"].as_array_mut()?;
     if projects.len() != raw.len() {
         return None;
@@ -118,42 +144,27 @@ pub(super) struct Request<'a> {
 }
 
 impl Request<'_> {
-    // A cached row can supply the observation only after this invocation
-    // resolved the exact registration and its engine. Do not probe twice.
-    fn refresh_named_compose(&self, data: &mut Value) -> Option<()> {
-        if self.filter.is_none() || crate::standard::identity().is_none() {
-            return Some(());
-        }
-        let projects = rows(self.registry, self.filter, self.engines)?;
-        let [project] = projects.as_slice() else {
-            return None;
-        };
-        let [row] = data["projects"].as_array_mut()?.as_mut_slice() else {
-            return None;
-        };
-        if !project.checkout.present
-            || row["project_dir"] != project.row["projectDir"]
-            || row["engine"] != "compose"
-            || row["backend"] == "native"
+    // Without a pin the standard CLI may have made a project-specific
+    // default choice before the request. Only a verified Compose choice
+    // can reuse the observation. Native needs current boot evidence.
+    fn named_reason(&self, projects: &[super::Project<'_>]) -> Option<Option<&'static str>> {
+        if self.filter.is_none()
+            || self.engines.environment.is_some()
+            || crate::standard::identity().is_none()
         {
+            return Some(None);
+        }
+        let [project] = projects else {
             return None;
+        };
+        match self.engines.project_choice(projects)? {
+            Some(("compose", reason)) => Some(Some(reason)),
+            Some(_) => None,
+            None => match self.engines.select(project.checkout.engine) {
+                ("compose", "project" | "global") => Some(None),
+                _ => None,
+            },
         }
-        match self.engines.project_choice(&projects)? {
-            Some(("compose", reason)) => {
-                row["engine_source"] = json!("default");
-                row["engine_reason"] = json!(reason);
-            }
-            Some(_) => return None,
-            None => {
-                let (engine, source) = self.engines.select(project.checkout.engine);
-                if engine != "compose" || source == "default" {
-                    return None;
-                }
-                row["engine_source"] = json!(source);
-                row.as_object_mut()?.remove("engine_reason");
-            }
-        }
-        Some(())
     }
 
     fn finish(&self, mut data: Value) -> Option<Hit> {
@@ -172,8 +183,23 @@ impl Request<'_> {
         let doc = data.as_object_mut()?;
         doc.remove("state_token");
         let profile = doc.remove("profiling").unwrap_or(Value::Null);
-        let compose = overlay(&mut data, self.registry, self.filter)?;
-        self.refresh_named_compose(&mut data)?;
+        let projects = rows(self.registry, self.filter, self.engines)?;
+        if self.filter.is_some()
+            && (self.engines.environment.is_some() || crate::standard::identity().is_some())
+        {
+            let [project] = projects.as_slice() else {
+                return None;
+            };
+            let [row] = data["projects"].as_array()?.as_slice() else {
+                return None;
+            };
+            if !project.checkout.present
+                || (!self.cmd.flag("summary") && row["project_dir"] != project.row["projectDir"])
+            {
+                return None;
+            }
+        }
+        let compose = overlay(&mut data, self, &projects)?;
         let status = self.cmd.path == "status";
         let provider = if compose || status {
             compose::inventory::provider(self.signal)
@@ -197,7 +223,7 @@ impl Request<'_> {
                 data.as_object_mut()?.remove("engine_reason");
             }
             data["provider"] = json!(provider);
-            enrich(&mut data, self)?;
+            enrich(&mut data, self, projects)?;
         }
         Some(Hit { data, profile })
     }

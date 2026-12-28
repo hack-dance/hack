@@ -1196,7 +1196,18 @@ esac"#,
 }
 
 fn listing(f: &Fixture, h: &Home, exe: &Path, args: &[&str]) -> Output {
+    listing_with_env(f, h, exe, args, &[])
+}
+
+fn listing_with_env(
+    f: &Fixture,
+    h: &Home,
+    exe: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
     f.command_at(exe)
+        .envs(env.iter().copied())
         .current_dir(&h.0)
         .env("HACK_HOME", &h.0)
         .env("XDG_RUNTIME_DIR", &h.0)
@@ -1213,6 +1224,18 @@ fn projects_reply(
     version: &str,
     args: &[&str],
     payload: &Value,
+) -> Value {
+    projects_reply_with_env(f, h, exe, version, args, payload, &[])
+}
+
+fn projects_reply_with_env(
+    f: &Fixture,
+    h: &Home,
+    exe: &Path,
+    version: &str,
+    args: &[&str],
+    payload: &Value,
+    env: &[(&str, &str)],
 ) -> Value {
     let profile = args.contains(&"--timings");
     let route = format!(
@@ -1231,7 +1254,7 @@ fn projects_reply(
             reply(&payload.to_string()),
         ],
         &["/v1/status", &route],
-        || listing(f, h, exe, args),
+        || listing_with_env(f, h, exe, args, env),
     );
     assert!(out.status.success(), "{out:?}");
     let data: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1247,6 +1270,374 @@ fn projects_reply(
         }
     }
     data
+}
+
+#[test]
+fn listing_uses_the_invoking_engine_for_registered_summaries() {
+    let (f, h, _) = listing_setup();
+    let version = env!("HACK_CLI_VERSION");
+    // Summary rows intentionally omit project_dir and kind.
+    let mut doc = json!({
+        "detail_level":"summary","generated_at":"cached","projects":[{
+            "project_id":"p1","repo_root":f.path,"name":"dashboard",
+            "engine":"compose","backend":"compose","engine_source":"default",
+            "engine_reason":"bundle_missing","status":"running"
+        }]
+    });
+    let named = &[
+        "projects",
+        "--project",
+        "dashboard",
+        "--summary",
+        "--timings",
+    ];
+    let all = &["projects", "--summary", "--timings"];
+    let compose = &[("HACK_RUNTIME_BACKEND", "compose")];
+    let native = &[("HACK_RUNTIME_BACKEND", "native")];
+    let check =
+        |args: &[&str], payload: &Value, env: &[(&str, &str)], engine: &str, cached: bool| {
+            let data = projects_reply_with_env(&f, &h, &f.binary, version, args, payload, env);
+            let row = &data["projects"][0];
+            assert_eq!(data["generated_at"] == "cached", cached);
+            assert_eq!(row["engine"], engine);
+            assert_eq!(row["engine_source"], "environment");
+            assert!(row.get("engine_reason").is_none());
+            if !cached {
+                assert_ne!(row["status"], "running");
+            }
+        };
+    check(named, &doc, compose, "compose", true);
+    check(named, &doc, native, "native", false);
+    check(all, &doc, native, "native", false);
+    doc["projects"][0]["engine"] = json!("native");
+    doc["projects"][0]["backend"] = json!("native");
+    check(all, &doc, native, "native", true);
+    check(all, &doc, compose, "compose", false);
+
+    // A preview activation commits its resolved engine even without an
+    // explicit environment override. Exercise the native hit without a VM.
+    let preview = [
+        ("HACK_CANDIDATE_ENTRYPOINT", "hack-v5"),
+        ("HACK_CANDIDATE_DEFAULT", "native"),
+        ("HACK_NATIVE_BINARY", "/unavailable"),
+    ];
+    check(all, &doc, &preview, "native", true);
+    let requests = fs::read_to_string(f.path.join("requests")).unwrap();
+    assert_eq!(requests.lines().filter(|r| r.starts_with("ps ")).count(), 3);
+    detached(&f);
+}
+
+#[test]
+fn an_unpinned_listing_checks_the_registered_setting_before_using_cached_state() {
+    let (f, h, mut payload) = listing_setup();
+    payload["detail_level"] = json!("summary");
+    let row = &mut payload["projects"][0];
+    row["engine_source"] = json!("environment");
+    row["engine_reason"] = json!("old");
+    row["backend"] = json!("compose");
+    row.as_object_mut().unwrap().remove("project_dir");
+    let version = env!("HACK_CLI_VERSION");
+    let all = &["projects", "--summary", "--timings"];
+    let named = &[
+        "projects",
+        "--summary",
+        "--project",
+        "dashboard",
+        "--timings",
+    ];
+    let check = |args: &[&str], engine: &str, source: &str, cached: bool| {
+        let data = projects_reply(&f, &h, &f.binary, version, args, &payload);
+        let row = &data["projects"][0];
+        assert_eq!(data["generated_at"] == "cached", cached);
+        assert_eq!(row["engine"], engine);
+        assert_eq!(row["engine_source"], source);
+        assert!(row.get("engine_reason").is_none());
+        if !cached {
+            assert_ne!(row["status"], "running");
+        }
+    };
+    check(all, "compose", "default", true);
+    let global = h.0.join("hack.config.json");
+    let project = f.path.join(".hack/hack.config.json");
+    fs::write(&global, r#"{"runtime":{"engine":"native"}}"#).unwrap();
+    check(all, "native", "global", false);
+    check(named, "native", "global", false);
+    fs::write(
+        &project,
+        r#"{"name":"dashboard","runtime":{"engine":"compose"}}"#,
+    )
+    .unwrap();
+    check(all, "compose", "project", true);
+    check(named, "compose", "project", true);
+    fs::write(&global, r#"{"runtime":{"engine":"compose"}}"#).unwrap();
+    fs::write(
+        &project,
+        r#"{"name":"dashboard","runtime":{"engine":"native"}}"#,
+    )
+    .unwrap();
+    check(all, "native", "project", false);
+    check(named, "native", "project", false);
+    detached(&f);
+}
+
+#[test]
+fn listing_rejects_a_global_engine_change_while_awaiting_the_daemon() {
+    let (f, h, payload) = listing_setup();
+    let version = env!("HACK_CLI_VERSION");
+    let out = listen_before_reply(
+        &h.socket(),
+        &[
+            reply(&json!({"version":version}).to_string()),
+            reply(&payload.to_string()),
+        ],
+        &[
+            "/v1/status",
+            "/v1/projects?include_global=false&include_unregistered=false&include_meta=false&summary=false&profile=false",
+        ],
+        || {
+            fs::write(
+                h.0.join("hack.config.json"),
+                r#"{"runtime":{"engine":"native"}}"#,
+            )
+            .unwrap()
+        },
+        || listing(&f, &h, &f.binary, &["projects"]),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "E_CONFIG_INVALID");
+    detached(&f);
+}
+
+#[test]
+fn named_preview_uses_the_registered_engine_before_consulting_the_daemon() {
+    let (f, h, mut doc) = listing_setup();
+    let version = env!("HACK_CLI_VERSION");
+    let args = &["projects", "--project", "dashboard", "--timings"];
+    let preview = [
+        ("HACK_CANDIDATE_ENTRYPOINT", "hack-v5"),
+        ("HACK_CANDIDATE_DEFAULT", "native"),
+        ("HACK_NATIVE_BINARY", "/unavailable"),
+    ];
+    let config = f.path.join(".hack/hack.config.json");
+    fs::write(
+        &config,
+        r#"{"name":"dashboard","runtime":{"engine":"compose"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        h.0.join("hack.config.json"),
+        r#"{"runtime":{"engine":"native"}}"#,
+    )
+    .unwrap();
+    let cached = projects_reply_with_env(&f, &h, &f.binary, version, args, &doc, &preview);
+    assert_eq!(cached["generated_at"], "cached");
+    assert_eq!(cached["projects"][0]["engine"], "compose");
+    assert_eq!(cached["projects"][0]["engine_source"], "environment");
+    let requests = fs::read_to_string(f.path.join("requests")).unwrap();
+    assert!(!requests.lines().any(|r| r.starts_with("ps ")));
+
+    doc["projects"][0]["engine"] = json!("native");
+    let fresh = projects_reply_with_env(&f, &h, &f.binary, version, args, &doc, &preview);
+    assert_ne!(fresh["generated_at"], "cached");
+    assert_eq!(fresh["projects"][0]["engine"], "compose");
+    let direct = listen(&h.socket(), &[], &[], || {
+        listing_with_env(
+            &f,
+            &h,
+            &f.binary,
+            &["projects", "--project", "dashboard", "--no-daemon"],
+            &preview,
+        )
+    });
+    assert!(direct.status.success(), "{direct:?}");
+    let value: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    assert_eq!(value["projects"][0]["engine"], "compose");
+
+    doc["projects"][0]["engine"] = json!("compose");
+    let out = listen_before_reply(
+        &h.socket(),
+        &[
+            reply(&json!({"version":version}).to_string()),
+            reply(&doc.to_string()),
+        ],
+        &[
+            "/v1/status",
+            "/v1/projects?filter=dashboard&include_global=false&include_unregistered=false&include_meta=false&summary=false&profile=true",
+        ],
+        || {
+            fs::write(
+                &config,
+                r#"{"name":"dashboard","runtime":{"engine":"native"}}"#,
+            )
+            .unwrap()
+        },
+        || listing_with_env(&f, &h, &f.binary, args, &preview),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "E_CONFIG_INVALID");
+    detached(&f);
+}
+
+#[test]
+fn named_preview_checks_volume_ownership_once_and_rejects_a_late_compose_edit() {
+    let (f, h, mut doc) = listing_setup();
+    let args = &["projects", "--project", "dashboard", "--timings"];
+    let preview = [
+        ("HACK_CANDIDATE_ENTRYPOINT", "hack-v5"),
+        ("HACK_CANDIDATE_DEFAULT", "native"),
+        ("HACK_NATIVE_BINARY", "/unavailable"),
+    ];
+    let version = env!("HACK_CLI_VERSION");
+    let inventory = || {
+        let log = fs::read_to_string(f.path.join("requests")).unwrap();
+        let probes: Vec<_> = log.lines().filter(|r| r.starts_with("ps ")).collect();
+        assert!(
+            probes
+                .iter()
+                .all(|r| r.contains("label=com.docker.compose.project=dashboard"))
+        );
+        assert_eq!(
+            log.lines().filter(|r| r.starts_with("volume ls ")).count(),
+            probes.len()
+        );
+        probes.len()
+    };
+    // No data means Native. Use a matching daemon reply to avoid a real VM.
+    doc["projects"][0]["engine"] = json!("native");
+    let fresh = projects_reply_with_env(&f, &h, &f.binary, version, args, &doc, &preview);
+    assert_eq!(fresh["generated_at"], "cached");
+    assert_eq!(fresh["projects"][0]["engine"], "native");
+    assert_eq!(inventory(), 1);
+
+    f.script(
+        "docker",
+        r#"echo "$*" >> "$HOME/requests"
+case "$1" in
+    info) if [ "$3" = '{{.ID}}' ]; then echo test-engine; else echo 'Docker Desktop'; fi;;
+    ps) exit 0;;
+    volume) echo '"dashboard"';;
+    *) exit 1;;
+esac"#,
+    );
+    doc["projects"][0]["engine"] = json!("compose");
+    let kept = projects_reply_with_env(&f, &h, &f.binary, version, args, &doc, &preview);
+    assert_eq!(kept["generated_at"], "cached");
+    assert_eq!(kept["projects"][0]["engine"], "compose");
+    assert_eq!(inventory(), 2);
+
+    let out = listen_before_reply(
+        &h.socket(),
+        &[
+            reply(&json!({"version":version}).to_string()),
+            reply(&doc.to_string()),
+        ],
+        &[
+            "/v1/status",
+            "/v1/projects?filter=dashboard&include_global=false&include_unregistered=false&include_meta=false&summary=false&profile=true",
+        ],
+        || {
+            fs::write(
+                f.path.join(".hack/docker-compose.yml"),
+                "name: other\nservices:\n  web:\n    image: scratch\n",
+            )
+            .unwrap()
+        },
+        || listing_with_env(&f, &h, &f.binary, args, &preview),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "E_CONFIG_INVALID");
+    assert_eq!(inventory(), 3);
+    detached(&f);
+}
+
+#[test]
+fn named_preview_keeps_an_unknown_private_selector_out_of_requests() {
+    let (f, h, _) = listing_setup();
+    let preview = [
+        ("HACK_CANDIDATE_ENTRYPOINT", "hack-v5"),
+        ("HACK_CANDIDATE_DEFAULT", "native"),
+        ("HACK_NATIVE_BINARY", "/unavailable"),
+    ];
+    let hidden = listen(&h.socket(), &[], &[], || {
+        listing_with_env(
+            &f,
+            &h,
+            &f.binary,
+            &["projects", "--project", "private/scratch"],
+            &preview,
+        )
+    });
+    assert!(hidden.status.success(), "{hidden:?}");
+    let data: Value = serde_json::from_slice(&hidden.stdout).unwrap();
+    assert_eq!(data["filter_redacted"], true);
+    let requests = fs::read_to_string(f.path.join("requests")).unwrap_or_default();
+    assert!(!requests.contains("private"));
+    assert!(!requests.contains("volume ls "));
+    detached(&f);
+}
+
+#[test]
+fn named_preview_defers_borrowed_registrations_before_a_daemon_request() {
+    let (f, h, _) = listing_setup();
+    let managed = Home::new();
+    fs::create_dir(managed.dir()).unwrap();
+    let args = &["projects", "--project", "dashboard"];
+    fs::write(
+        f.path.join(".hack/hack.config.json"),
+        r#"{"runtime":{"engine":"native"}}"#,
+    )
+    .unwrap();
+    let env = [
+        ("HACK_CANDIDATE_ENTRYPOINT", "hack-v5"),
+        ("HACK_CANDIDATE_DEFAULT", "native"),
+        ("HACK_NATIVE_BINARY", "/unavailable"),
+        ("HACK_CANDIDATE_CLI_HOME", managed.0.to_str().unwrap()),
+        ("HACK_CANDIDATE_NATIVE_HOME", managed.0.to_str().unwrap()),
+    ];
+    let out = listen(&managed.socket(), &[], &[], || {
+        listen(&h.socket(), &[], &[], || {
+            listing_with_env(&f, &h, &f.binary, args, &env)
+        })
+    });
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(f.path.join("transfers")).unwrap(),
+        "transfer\n"
+    );
+    assert!(!f.path.join("requests").exists());
+}
+
+#[test]
+fn pinned_listing_rechecks_the_named_checkout_after_a_matching_reply() {
+    let (f, h, mut doc) = listing_setup();
+    let env = &[("HACK_RUNTIME_BACKEND", "compose")];
+    let args = &["projects", "--project", "dashboard"];
+    let version = env!("HACK_CLI_VERSION");
+    let dir = doc["projects"][0]["project_dir"].clone();
+    doc["projects"][0]["project_dir"] = json!(h.0.join("stale"));
+    let fresh = projects_reply_with_env(&f, &h, &f.binary, version, args, &doc, env);
+    assert_ne!(fresh["generated_at"], "cached");
+    doc["projects"][0]["project_dir"] = dir;
+    let out = listen_before_reply(
+        &h.socket(),
+        &[
+            reply(&json!({"version":version}).to_string()),
+            reply(&doc.to_string()),
+        ],
+        &[
+            "/v1/status",
+            "/v1/projects?filter=dashboard&include_global=false&include_unregistered=false&include_meta=false&summary=false&profile=false",
+        ],
+        || fs::write(f.path.join(".hack/hack.toml"), "").unwrap(),
+        || listing_with_env(&f, &h, &f.binary, args, env),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "E_CONFIG_INVALID");
+    detached(&f);
 }
 
 #[test]
@@ -1297,10 +1688,8 @@ fn listing_refreshes_intent_and_provider_without_a_docker_scan() {
     assert_eq!(data["generated_at"], "cached");
     assert_eq!(data["projects"][0]["autostart"]["paused"], true);
     assert_ne!(data["projects"][0]["provider"], "old");
-    if option_env!("HACK_CLI_STANDARD_NATIVE").is_some_and(|value| value != "off") {
-        assert_eq!(data["projects"][0]["engine_source"], "global");
-        assert!(data["projects"][0].get("engine_reason").is_none());
-    }
+    assert_eq!(data["projects"][0]["engine_source"], "global");
+    assert!(data["projects"][0].get("engine_reason").is_none());
     assert!(data.get("profiling").is_none() && data.get("state_token").is_none());
     let requests = fs::read_to_string(f.path.join("requests")).unwrap();
     assert!(!requests.lines().any(|r| r.starts_with("ps")));
@@ -1321,6 +1710,26 @@ fn named_listing_rechecks_inventory_and_rejects_a_different_cached_engine() {
     let requests = fs::read_to_string(f.path.join("requests")).unwrap();
     assert_eq!(requests.lines().filter(|r| r.starts_with("ps ")).count(), 1);
     assert!(requests.contains("label=com.docker.compose.project=dashboard"));
+    let summary = &[
+        "projects",
+        "--project",
+        "dashboard",
+        "--timings",
+        "--summary",
+    ];
+    let mut brief = doc.clone();
+    brief["detail_level"] = json!("summary");
+    brief["projects"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("project_dir");
+    let cached = projects_reply(&f, &h, &f.binary, env!("HACK_CLI_VERSION"), summary, &brief);
+    assert_eq!(cached["generated_at"], "cached");
+    let requests = fs::read_to_string(f.path.join("requests")).unwrap();
+    assert_eq!(requests.lines().filter(|r| r.starts_with("ps ")).count(), 2);
+    brief["projects"][0]["project_dir"] = json!(h.0.join("stale"));
+    let fresh = projects_reply(&f, &h, &f.binary, env!("HACK_CLI_VERSION"), summary, &brief);
+    assert_ne!(fresh["generated_at"], "cached");
     doc["projects"][0]["engine"] = json!("native");
     let data = projects_reply(&f, &h, &f.binary, env!("HACK_CLI_VERSION"), args, &doc);
     assert_ne!(data["generated_at"], "cached");
@@ -1400,6 +1809,7 @@ fn compare_cached_projects_and_status() {
         &["status"],
     ] {
         let mut doc = payload.clone();
+        doc["projects"][0]["engine_source"] = json!("global");
         if args.contains(&"--summary") {
             doc["detail_level"] = json!("summary");
         }

@@ -41,14 +41,16 @@ tests can fail. A green test check qualifies only the tests actually run.
 
 | Ready PR into `next` | Docker qualification |
 | --- | --- |
-| Nonempty diff limited to the model registry, `tests/models/**`, `packages/runtime-core/**` and `docs/**` | Skip Docker E2E, runtime images and Linux process lifetime |
-| Any other changed path | Follow the existing scope policy |
+| Nonempty diff limited to the model registry, `tests/models/**`, `docs/**`, and files other than `Cargo.toml` and `Cargo.lock` in `packages/runtime-core/`, `hack-vmm/`, `hack-vm-protocol/`, `hack-vm-agent/` and `hack-image-store/` (`packages/runtime-core/Cargo.lock` is also allowed) | Skip Docker E2E, runtime images and Linux process lifetime |
+| Any other changed path, including a `Cargo.toml` in those crates | Follow the existing scope policy |
 | `ci:e2e` or `ci:full` | Follow the label's existing qualification policy |
 
 The exception leaves the compiler, candidate, state-model, build and docs
 selections under the existing policy. The workflow checks both sides of
 renames. Integration pushes continue to qualify Docker under the existing
-push policy. The static guard tests stay selected in the Linux pool for
+push policy. `dist/hack` links `runtime-core`, `hack-vmm` and `hack-vm-protocol`,
+so a `next` push that changes their non-test, non-Markdown files runs the Docker
+tier even when nothing else changed. `ci:e2e` does the same on a ready PR. The static guard tests stay selected in the Linux pool for
 ordinary PRs; they run in both pools.
 The task-catalog guard checks recipe provenance digests in `.hack/tasks.json`
 against the checkout.

@@ -813,6 +813,10 @@ test.each([
   "tests/models/sample.tla",
   "packages/runtime-core/src/sample.rs",
   "packages/runtime-core/Cargo.lock",
+  "packages/hack-vmm/src/sample.rs",
+  "packages/hack-vm-protocol/src/sample.rs",
+  "packages/hack-vm-agent/src/sample.rs",
+  "packages/hack-image-store/src/sample.rs",
   "docs/sample.md",
 ])("skips just Docker for allowlisted next diffs paired with %s", async (also) => {
   const outputs = await scope({
@@ -831,6 +835,10 @@ test.each([
   { also: "src/value.ts" },
   { also: "tests/docker-context.test.ts" },
   { also: ".github/workflows/other.yml" },
+  { also: "packages/runtime-core/Cargo.toml" },
+  { also: "packages/hack-vmm/Cargo.toml" },
+  { also: "packages/hack-vmm/Cargo.lock" },
+  { also: "packages/hack-cli/src/sample.rs" },
   { full: true },
   { e2e: true },
   { baseRef: "main" },

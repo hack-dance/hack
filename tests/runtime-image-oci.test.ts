@@ -10,9 +10,56 @@ const revision = "a".repeat(40);
 const indexType = "application/vnd.oci.image.index.v1+json";
 const manifestType = "application/vnd.oci.image.manifest.v1+json";
 
+// Stop at Buildx so the test can inspect the actual export without a daemon.
+test("native OCI exports name each variant for BuildKit provenance", () => {
+  const root = mkdtempSync(join(tmpdir(), "hack-export-"));
+  try {
+    for (const variant of ["runtime", "slim"]) {
+      const tag = `ghcr.io/example/hack:${version}${variant === "slim" ? "-slim" : ""}`;
+      const result = spawnSyncBounded(
+        [
+          "bash",
+          "-c",
+          `
+          set -euo pipefail
+          export RUNTIME_TAG="ghcr.io/example/hack:${version}"
+          export SLIM_TAG="$RUNTIME_TAG-slim"
+          git() { [[ "$*" == "rev-parse HEAD" ]] && echo "${revision}"; }
+          docker() { printf '%s\\n' "$@"; exit 0; }
+          source "$0" "$@"
+        `,
+          join(import.meta.dir, "../scripts/runtime-image-oci.sh"),
+          "build",
+          variant,
+          version,
+          revision,
+          "linux/amd64",
+          "layout",
+          "local-smoke:only",
+        ],
+        { cwd: root, timeout: 5000 }
+      );
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const args = result.stdout.toString().trim().split("\n");
+      expect(args.slice(0, 2)).toEqual(["buildx", "build"]);
+      expect(args.filter((arg) => arg === "--tag")).toHaveLength(1);
+      expect(args[args.indexOf("--tag") + 1]).toBe(tag);
+      expect(args).toContain("--provenance=mode=min");
+      expect(args).toContain("type=oci,tar=false,dest=layout");
+      expect(args).not.toContain("--push");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // Small standalone OCI exports model the read-only, shared blobs written by
 // BuildKit. Skopeo can inspect and copy them without a daemon or a registry.
-function fixture(directory: string, arch: string, wrongSubject = false) {
+function fixture(
+  directory: string,
+  arch: string,
+  issue?: "reference" | "empty" | "wrong-digest"
+) {
   const blobs = join(directory, "blobs", "sha256");
   mkdirSync(blobs, { recursive: true });
   function blob(mediaType: string, value: unknown) {
@@ -39,13 +86,28 @@ function fixture(directory: string, arch: string, wrongSubject = false) {
     config,
     layers: [],
   });
+  const predicateType = "https://slsa.dev/provenance/v1";
+  const subject = {
+    name: `pkg:docker/ghcr.io/example/hack@${version}?platform=linux%2F${arch}`,
+    digest: {
+      sha256: (issue === "wrong-digest" ? config : image).digest.slice(7),
+    },
+  };
   const proof = blob(manifestType, {
     schemaVersion: 2,
     mediaType: manifestType,
     subject: image,
     artifactType: "application/vnd.docker.attestation.manifest.v1+json",
     config: blob("application/vnd.oci.empty.v1+json", {}),
-    layers: [blob("application/vnd.in-toto+json", { subject: [image] })],
+    layers: [
+      {
+        ...blob("application/vnd.in-toto+json", {
+          predicateType,
+          subject: issue === "empty" ? [] : [subject],
+        }),
+        annotations: { "in-toto.io/predicate-type": predicateType },
+      },
+    ],
   });
   const manifests = [
     { ...image, platform: { architecture: arch, os: "linux" } },
@@ -54,9 +116,8 @@ function fixture(directory: string, arch: string, wrongSubject = false) {
       platform: { architecture: "unknown", os: "unknown" },
       annotations: {
         "vnd.docker.reference.type": "attestation-manifest",
-        "vnd.docker.reference.digest": wrongSubject
-          ? proof.digest
-          : image.digest,
+        "vnd.docker.reference.digest":
+          issue === "reference" ? proof.digest : image.digest,
       },
     },
   ];
@@ -89,7 +150,7 @@ test.skipIf(
     try {
       const amd64 = fixture(join(root, "amd64"), "amd64");
       const arm64 = fixture(join(root, "arm64"), "arm64");
-      fixture(join(root, "mismatched"), "arm64", true);
+      fixture(join(root, "mismatched"), "arm64", "reference");
       const assemble = (arch: string, variant = "runtime") =>
         spawnSyncBounded(
           [
@@ -107,6 +168,16 @@ test.skipIf(
         );
       const result = assemble("arm64");
       expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const warning =
+        "Could not confirm the provenance subject for runtime linux/";
+      expect(result.stderr.toString()).not.toContain(warning);
+      for (const issue of ["empty", "wrong-digest"] as const) {
+        fixture(join(root, issue), "arm64", issue);
+        const legacy = assemble(issue);
+        expect(legacy.exitCode, legacy.stderr.toString()).toBe(0);
+        expect(legacy.stderr.toString()).toContain(`${warning}arm64`);
+        expect(legacy.stderr.toString()).not.toContain(`${warning}amd64`);
+      }
       const copy = spawnSyncBounded(
         ["skopeo", "inspect", "--raw", "oci:pair-arm64-runtime-readback"],
         { cwd: root, timeout: 5000 }

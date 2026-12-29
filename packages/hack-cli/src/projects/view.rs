@@ -3,7 +3,7 @@
 use super::{
     Engines,
     autostart::{Global, Intent},
-    checkout::{Checkout, Hosts, Worktree},
+    checkout::{BranchSelection, Checkout, Hosts, Worktree},
     live::{self, state},
     sessions::{self, Session},
 };
@@ -130,7 +130,7 @@ enum Projection<'a> {
         dev_host: Option<&'a str>,
         repo_root: Option<&'a str>,
         project_dir: Option<&'a str>,
-        ownership: Option<Ownership>,
+        ownership: Option<&'static Ownership>,
         defined_services: Option<&'a [String]>,
         extensions_enabled: Option<[(); 0]>,
         features: Option<[(); 0]>,
@@ -141,6 +141,8 @@ enum Projection<'a> {
         compose_project: Option<&'a str>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         compose_project_unresolved: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compose_auto_branch: Option<&'a str>,
         branch_runtime: &'a [live::Branch],
         branch_copies: Copies<'a>,
         native_branch_runtime: &'a [live::recorded::Recorded],
@@ -161,6 +163,13 @@ struct Ownership {
     owner_id: (),
     managed_by: &'static str,
 }
+
+static LOCAL_OWNERSHIP: Ownership = Ownership {
+    mode: "local",
+    owner_type: "user",
+    owner_id: (),
+    managed_by: "local",
+};
 
 pub(super) struct Project<'a> {
     pub row: &'a Value,
@@ -284,12 +293,7 @@ impl Project<'_> {
                 dev_host,
                 repo_root,
                 project_dir,
-                ownership: info.present.then_some(Ownership {
-                    mode: "local",
-                    owner_type: "user",
-                    owner_id: (),
-                    managed_by: "local",
-                }),
+                ownership: info.present.then_some(&LOCAL_OWNERSHIP),
                 defined_services,
                 extensions_enabled: configured.then_some([]),
                 features: configured.then_some([]),
@@ -298,7 +302,16 @@ impl Project<'_> {
                 runtime_status,
                 runtime,
                 compose_project: info.compose.as_deref(),
-                compose_project_unresolved: registered && !info.native && info.compose.is_none(),
+                compose_project_unresolved: registered
+                    && !info.native
+                    && (info.compose.is_none()
+                        || backend == "compose" && info.selection == BranchSelection::Unresolved),
+                compose_auto_branch: match &info.selection {
+                    BranchSelection::Automatic(slug) if registered && backend == "compose" => {
+                        Some(slug)
+                    }
+                    _ => None,
+                },
                 branch_runtime: &self.live.branches,
                 branch_copies: Copies(self),
                 native_branch_runtime: &self.live.recorded,

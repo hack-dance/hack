@@ -2679,6 +2679,25 @@ process takes over the socket, the client sends it no request. Metrics
 report an unavailable daemon and listings use direct observation. If
 local inputs cannot be verified after a daemon request, the listing
 reports an error without replaying the command.
+
+The daemon reuses the Docker scan and checks current checkout ownership
+and saved worktree mappings for each response. The shared inventory worker
+reports Native status as unknown so a slow guest cannot hold up the list.
+Desktop checks Native services separately with `ps`. The CLI reads Native
+state directly when a listing needs live status. If the registry or engine
+setting changes during a read, or the daemon cannot establish ownership,
+it declines the snapshot.
+
+When a registered Compose project is itself a verified linked Git worktree
+with no other registered checkouts, a full inventory can include
+`compose_auto_branch`. This is the branch slug the checkout selects by
+default. Its entry in `branch_copies` identifies the branch's Compose
+project. The unsuffixed `compose_project` still names the main instance.
+Use the explicit branch to read its logs. If a detached HEAD or ambiguous
+branch prevents automatic selection, `compose_project_unresolved` marks
+the target unavailable. The other projects remain visible. Hack leaves the
+registration, other checkouts and the default engine alone.
+
 Candidate runs never start a stable daemon.
 Service-managed startup, stale records and unsupported socket layouts
 transfer before the first API request.
@@ -3379,10 +3398,16 @@ the DNS result also appears separately. Service and network reads wait up to
 15 seconds. A network list timeout reports `E_TIMEOUT`. You can interrupt
 the command even if the program receiving its output stops reading.
 
-Ordinary status can offer to start a stopped backend. Startup, missing
-stack directories and legacy integration settings can still require the
-compatibility executable. Once Docker answers, an interrupted or failed
-status check never dispatches the command a second time.
+If a stack directory or its Compose file is absent, status reports the
+missing installation and checks the other stack independently. A Native
+preview can have a separate home. Use
+`HACK_RUNTIME_BACKEND=compose hack global status` to inspect the shared
+Compose stack for that invocation. This leaves the default engine unchanged.
+
+Ordinary status can offer to start a stopped backend. Startup and legacy
+integration settings can still require the compatibility executable.
+Once Docker answers, an interrupted or failed status check never dispatches
+the command a second time.
 
 Use `hack global status --json --observe` to inspect the stack without
 starting Docker, the daemon or a service. The result distinguishes a

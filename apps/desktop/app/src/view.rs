@@ -618,7 +618,7 @@ impl HackApp {
         if !self.model.finish_refresh(token, snap) {
             return false;
         }
-        if !self.empty_preview()
+        if !self.can_check_compose()
             || previous_cli.as_ref() != self.model.snapshot().map(|s| &s.cli_version)
         {
             self.compose_view = Default::default();
@@ -1651,9 +1651,12 @@ impl HackApp {
                 }
             }
             Phase::Ready => {
+                if self.can_check_compose() {
+                    projects = projects.child(self.compose_sidebar(ui, cx));
+                }
                 projects = projects.child(self.project_tree(list, ui, cx));
             }
-            Phase::Empty if self.empty_preview() => {
+            Phase::Empty if self.can_check_compose() => {
                 projects = projects.child(self.compose_sidebar(ui, cx));
             }
             Phase::Empty
@@ -2573,7 +2576,7 @@ impl Render for HackApp {
                 &ui,
             )
             .into_any_element(),
-            Phase::Empty if self.empty_preview() => empty_pane(
+            Phase::Empty if self.can_check_compose() => empty_pane(
                 Glyph::Folder,
                 "No projects in this preview",
                 "Check the Compose list in the sidebar to find your existing projects.",
@@ -3415,6 +3418,94 @@ mod window_tests {
                 assert!(matches!(a.compose_view, ComposeView::Idle));
             })
         });
+    }
+
+    #[test]
+    fn compose_check_is_available_beside_native_and_saved_only_projects() {
+        use gpui_kit::test::TestWindowExt as _;
+        let source = Arc::new(Listing::default());
+        let (mut cx, handle, app) = window(source.clone());
+        let mut snap = source.snapshot_with(false).unwrap();
+        snap.daemon_compatible = Some(true);
+        snap.projects.projects.retain(|p| p.is_native());
+        assert!(!snap.projects.projects.is_empty());
+        cx.update_window(handle, |_, window, cx| {
+            for saved in [true, false] {
+                snap.projects.registry_only = saved;
+                for project in &mut snap.projects.projects {
+                    project.backend = Some(if saved { "compose" } else { "native" }.into());
+                }
+                app.update(cx, |a, cx| {
+                    if saved {
+                        a.model.source_changed();
+                    }
+                    let token = a.model.begin_refresh();
+                    assert!(a.apply_refresh(token, Ok(snap.clone()), cx));
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("check-compose-inventory").is_some());
+                assert!(!source.calls.lock().unwrap().iter().any(|x| x == "compose"));
+            }
+            snap.daemon_compatible = Some(false);
+            app.update(cx, |a, cx| {
+                let token = a.model.begin_refresh();
+                assert!(a.apply_refresh(token, Ok(snap), cx));
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("check-compose-inventory").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_declined_live_refresh_keeps_the_branch_log_filter_and_open_editor() {
+        let (mut cx, handle, app) = window(Arc::new(Listing::default()));
+        let live = fixtures::snapshot(Fixture::GroupedSidebar).unwrap();
+        let key =
+            InstanceKey::branch_at("storefront", "release-2", Some("/work/storefront".into()));
+        let mut saved = live.clone();
+        saved.projects = hack_desktop_core::models::ProjectsPayload {
+            registry_only: true,
+            projects: vec![hack_desktop_core::models::ProjectRow {
+                name: "storefront".into(),
+                status: "unknown".into(),
+                backend: Some("compose".into()),
+                checkout_verified: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                let token = a.model.begin_refresh();
+                assert!(a.apply_refresh(token, Ok(live.clone()), cx));
+                // Selecting through the fixture UI would load the default
+                // snapshot, replacing the grouped checkout we just installed.
+                a.model.apply(Event::SelectInstance(key.clone()));
+                assert_eq!(a.model.selected_key().as_ref(), Some(&key));
+                a.logs.model.set_service(Some("deploy".into()));
+                a.logs.model.start(true);
+                let logs = a.logs.model.clone();
+                a.open_env_edit(None, window, cx);
+                let edit = a.env_edit.as_ref().unwrap().id;
+                for (snapshot, readable) in [(saved.clone(), false), (live, true)] {
+                    let token = a.model.begin_refresh();
+                    assert!(a.apply_refresh(token, Ok(snapshot), cx));
+                    assert_eq!(a.model.selected_key().as_ref(), Some(&key));
+                    assert_eq!(a.model.project_list_readable(), readable);
+                    assert_eq!(a.model.can_start(&key), readable);
+                    assert_eq!(a.logs.model, logs);
+                    assert_eq!(a.env_edit.as_ref().map(|e| e.id), Some(edit));
+                }
+                a.model.source_changed();
+                let token = a.model.begin_refresh();
+                assert!(a.apply_refresh(token, Ok(saved), cx));
+                assert!(a.model.snapshot().unwrap().projects.registry_only);
+                assert!(a.model.selected_runtime_target().is_none());
+                assert!(a.env_edit.is_none());
+            });
+        })
+        .unwrap();
     }
 
     #[test]

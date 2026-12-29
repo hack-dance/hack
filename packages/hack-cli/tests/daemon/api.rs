@@ -1,5 +1,7 @@
 //! Real private Unix sockets and exact CLI responses. All service managers
 //! are fixtures and every home, including the short socket fallback, is ours.
+#[path = "inventory.rs"]
+mod inventory;
 use super::setup;
 use crate::common::Fixture;
 use serde_json::{Value, json};

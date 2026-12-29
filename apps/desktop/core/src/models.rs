@@ -23,6 +23,9 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProjectsPayload {
+    /// The checked CLI could only read saved names. No runtime or actions.
+    #[serde(skip)]
+    pub registry_only: bool,
     pub generated_at: Option<String>,
     pub detail_level: Option<String>,
     /// `false` when the container runtime could not be read.
@@ -83,6 +86,10 @@ pub struct ProjectRow {
     pub runtime: Option<ProjectRuntime>,
     pub compose_project: Option<String>,
     pub compose_project_unresolved: bool,
+    /// The registered checkout implicitly runs this branch. The unsuffixed
+    /// project is still a distinct observation, never a command target here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose_auto_branch: Option<String>,
     #[serde(skip)]
     pub checkout_verified: Option<bool>,
     /// Canonical ownership resolved with the branch observations.

@@ -9,11 +9,32 @@ use crate::project::registry;
 // short deadline for the independent --observe and proxy inspect probes.
 const STATUS_LIMIT: Duration = Duration::from_secs(15);
 
+// An uninstalled stack is a status result. A path we cannot validate
+// still belongs to the compatibility reader before any engine contact.
+#[derive(PartialEq)]
+enum StackFile {
+    Missing,
+    Installed(String),
+}
+
+impl StackFile {
+    fn read(home: &Path, name: &str) -> Option<Self> {
+        let dir = home.join(name);
+        if inputs::absent(&dir) {
+            return Some(Self::Missing);
+        }
+        Some(match inputs::document(&dir.join("docker-compose.yml"))? {
+            None => Self::Missing,
+            Some(text) => Self::Installed(text),
+        })
+    }
+}
+
 #[derive(PartialEq)]
 struct Plan {
     config: PathBuf,
-    caddy: String,
-    logging: Option<String>,
+    caddy: StackFile,
+    logging: Option<StackFile>,
     #[cfg(target_os = "linux")]
     domains: Vec<String>,
 }
@@ -56,9 +77,9 @@ impl Plan {
                 }
             }
         }
-        let caddy = inputs::document(&home.join("caddy/docker-compose.yml"))?.unwrap_or_default();
+        let caddy = StackFile::read(home, "caddy")?;
         let logging = if logging_enabled(home)? {
-            Some(inputs::document(&home.join("logging/docker-compose.yml"))?.unwrap_or_default())
+            Some(StackFile::read(home, "logging")?)
         } else {
             None
         };
@@ -82,7 +103,17 @@ fn lines(raw: &[u8]) -> Vec<Value> {
 }
 
 impl Client<'_> {
-    fn classic_stack(&self, name: &str) -> (Value, Option<Vec<Value>>) {
+    fn classic_stack(
+        &self,
+        name: &str,
+        stack: &StackFile,
+        hint: &str,
+    ) -> (Value, Option<Vec<Value>>) {
+        if *stack == StackFile::Missing {
+            let file = self.stack.home.join(name).join("docker-compose.yml");
+            let message = format!("Missing {} ({hint})", file.display());
+            return (json!({"ok":false, "error":message, "services":[]}), None);
+        }
         let Some(bytes) = Task::inspect(
             self.stack.compose(name).args(["ps", "--format", "json"]),
             self.signal,
@@ -158,22 +189,24 @@ fn inactive(path: &Path) -> [(&'static str, Value); 11] {
 }
 
 impl Status {
-    fn inspect(client: &Client<'_>, plan: &Plan) -> io::Result<Self> {
+    fn inspect(client: &Client<'_>, plan: &Plan, hint: &str) -> io::Result<Self> {
         thread::scope(|scope| {
             #[cfg(target_os = "linux")]
             let resolver = scope.spawn(|| linux_dns(plan, client.signal));
             let logs = scope.spawn(|| {
-                if plan.logging.is_some() {
-                    client.classic_stack("logging").0
+                if let Some(stack) = &plan.logging {
+                    client.classic_stack("logging", stack, hint).0
                 } else {
                     client.logging_off(STATUS_LIMIT)
                 }
             });
             let networks = scope.spawn(|| client.classic_networks());
-            let (caddy, rows) = client.classic_stack("caddy");
-            let proxy = client
-                .proxy(rows.as_deref(), &plan.caddy)
-                .unwrap_or_else(|| json!({"ok":null,"readable":false,"issues":[]}));
+            let (caddy, rows) = client.classic_stack("caddy", &plan.caddy, hint);
+            let proxy = match &plan.caddy {
+                StackFile::Installed(text) => client.proxy(rows.as_deref(), text),
+                StackFile::Missing => None,
+            }
+            .unwrap_or_else(|| json!({"ok":null,"readable":false,"issues":[]}));
             let logging = logs.join();
             let networks = networks.join();
             #[cfg(target_os = "linux")]
@@ -238,6 +271,7 @@ impl Status {
 pub(in crate::compose::global) fn run(
     cmd: &Invocation,
     home: PathBuf,
+    hint: &str,
     signal: &AtomicUsize,
 ) -> Option<io::Result<ExitCode>> {
     let plan = Plan::read(&home)?;
@@ -257,7 +291,7 @@ pub(in crate::compose::global) fn run(
         stack: &stack,
         signal,
     };
-    let status = Status::inspect(&client, &plan);
+    let status = Status::inspect(&client, &plan, hint);
     if let Some(exit) = interrupted_exit(signal) {
         return Some(Ok(exit));
     }

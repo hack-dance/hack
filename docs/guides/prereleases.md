@@ -456,8 +456,13 @@ gh workflow run release.yml --ref next \
 Recovery accepts only the latest published preview. Use its version and
 full commit SHA. The workflow compares the tag, release and checksum of
 `prerelease.json` before building. AMD64 and ARM64 runners each build
-and smoke-test the full and slim images. The publisher combines the
-tested images and their provenance without recompiling under emulation.
+and smoke-test the full and slim images. Each new build uses its versioned
+GHCR tag so BuildKit records the platform image digest in the provenance
+statement. The publisher combines the tested images and their provenance
+without recompiling under emulation. Assembly warns if a build record
+doesn't identify its platform image. Older archives can still be recovered
+unchanged. Check any warnings before promoting a release.
+
 Running the image workflow directly only verifies the build. Publishing
 requires the Release workflow.
 

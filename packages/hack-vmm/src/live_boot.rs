@@ -3068,7 +3068,7 @@ impl BenchStackOptions {
 /// Outcome of executing the multi-service stack benchmark over an already-negotiated [`Session`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BenchStackSessionOutcome {
-    pub host_memory_pressure: crate::memory_controller::HostMemoryPressure,
+    pub host_memory_pressure: crate::host_pressure::HostMemoryPressure,
     pub host_idle_cpu: Option<HostIdleCpuSample>,
     pub web_start: ContainerStartReport,
     pub worker_start: ContainerStartReport,
@@ -3102,7 +3102,7 @@ pub struct BenchStackSessionOutcome {
 pub struct BenchStackReport {
     pub host_idle_cpu: Option<HostIdleCpuSample>,
     /// Host-wide memory pressure sampled by the host-native telemetry reader.
-    pub host_memory_pressure: crate::memory_controller::HostMemoryPressure,
+    pub host_memory_pressure: crate::host_pressure::HostMemoryPressure,
     pub ready: bool,
     pub config_path: String,
     pub libkrun_path: String,
@@ -3441,7 +3441,7 @@ pub fn bench_stack_session(
 
     let host_footprint_after_stack = worker_pid.and_then(sample_process_footprint);
     let memory_stats_after_stack = query_memory_stats_opt(session)?;
-    let host_memory_pressure = crate::memory_controller::sample_host_pressure();
+    let host_memory_pressure = crate::host_pressure::sample_host_pressure();
     let host_idle_cpu = sample_idle_cpu(worker_pid);
 
     // 8. Tear down host proxy, guest TCP forwarder, and both persistent containers cleanly.
@@ -5237,7 +5237,7 @@ mod tests {
         // Verify BenchStackReport serializes cleanly to JSON.
         let report = BenchStackReport {
             host_idle_cpu: None,
-            host_memory_pressure: crate::memory_controller::HostMemoryPressure::Normal,
+            host_memory_pressure: crate::host_pressure::HostMemoryPressure::Normal,
             ready: true,
             config_path: options.config_path.display().to_string(),
             libkrun_path: options.libkrun_path.display().to_string(),

@@ -1,4 +1,4 @@
-//! End-to-end integration test driving [`VmmLauncher`] + [`VmmSupervisor`] over a
+//! End-to-end integration test driving [`VmmLauncher`] and a v2 [`Session`] over a
 //! real `UnixStream::pair()` against a live `hack_vm_agent` v2 server thread with
 //! tempdir-backed fake OS ops (zero VMs spawned).
 
@@ -14,12 +14,8 @@ use hack_vm_protocol::{
     ALL_CAPABILITIES, CAP_BOOTSTRAP, DaemonKind, DaemonLifecycle, VERSION, client::Session,
 };
 use hack_vmm::{
-    VmmError,
     config::{KernelSpec, VmConfig, VmmLauncher},
     krun::{KernelFormat, KrunApi, KrunCallRecord, MockKrunApi, default_live_resize_flags},
-    memory_controller::HostMemoryPressure,
-    power::{PowerControllerConfig, PowerState},
-    supervisor::{BootstrapPlan, VmmSupervisor},
 };
 use std::{
     fs, io,
@@ -638,7 +634,7 @@ impl Drop for TestAgentHarness {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
+fn end_to_end_vmm_agent_v2_lifecycle() {
     let mut harness = TestAgentHarness::start("owner-token-e2e-v51");
     let workspace_mount = harness.root.join("mnt/work");
     let engine_mount = harness.root.join("mnt/eng");
@@ -718,48 +714,22 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     assert_eq!(session.incarnation, TEST_INCARNATION_ID);
 
     // -----------------------------------------------------------------------
-    // Steps 3, 4, 5: VmmSupervisor::boot_and_bootstrap
-    //   - CAP_BOOTSTRAP: VerifyOwner, ConfigureMount (share + readonly EROFS),
-    //                    ConfigureNetwork, EnableRosetta
-    //   - CAP_SOCKETS: ExposeUnixSocket + MountUnixSocket verified at 0o600
-    //   - CAP_DAEMON: DaemonStart(Containerd) + DaemonStatus -> Running
-    // -----------------------------------------------------------------------
-    let mut supervisor =
-        VmmSupervisor::from_vm_config(&vm_config, PowerControllerConfig::default())
-            .with_control_transport(Arc::new(hack_vmm::control_client::MockControlClient::new(
-                2048, 2,
-            )));
-
-    let plan = BootstrapPlan::new()
-        .with_owner_token("owner-token-e2e-v51")
-        .add_mount("workspace", workspace_mount.to_string_lossy(), false)
-        .add_mount("engine-erofs", engine_mount.to_string_lossy(), true)
-        .with_network(
+    // Exercise the agent RPCs directly over the negotiated session.
+    session.verify_owner("owner-token-e2e-v51").unwrap();
+    session
+        .configure_mount("workspace", workspace_mount.to_string_lossy(), false)
+        .unwrap();
+    session
+        .configure_mount("engine-erofs", engine_mount.to_string_lossy(), true)
+        .unwrap();
+    session
+        .configure_network(
             1500,
             vec!["1.1.1.1".to_owned(), "8.8.8.8".to_owned()],
             vec!["hack.internal".to_owned()],
         )
-        .with_rosetta("/mnt/rosetta/rosetta")
-        .expose_socket(containerd_sock.to_string_lossy(), 5001, 0o600)
-        .mount_socket(host_proxy_sock.to_string_lossy(), 5002, 0o600)
-        .with_daemon(
-            DaemonKind::Containerd,
-            containerd_sock.to_string_lossy(),
-            containerd_data.to_string_lossy(),
-            vec!["--log-level=info".to_owned()],
-        );
-
-    let report = supervisor
-        .boot_and_bootstrap(&mut session, &plan)
-        .expect("boot_and_bootstrap across all v2 capabilities");
-
-    assert!(supervisor.is_bootstrapped());
-    assert_eq!(report.protocol_version, 2);
-    assert_eq!(report.negotiated_capabilities, ALL_CAPABILITIES);
-    assert!(report.owner_detail.is_some());
-    assert_eq!(report.mount_details.len(), 2);
-    assert_eq!(report.mount_details[0].0, "workspace");
-    assert_eq!(report.mount_details[1].0, "engine-erofs");
+        .unwrap();
+    session.enable_rosetta("/mnt/rosetta/rosetta").unwrap();
 
     // Verify CAP_BOOTSTRAP side effects on fake OS boundaries.
     let recorded_mounts = harness.bootstrap.mounts();
@@ -790,12 +760,13 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     );
 
     // Verify CAP_SOCKETS side effects and on-disk 0o600 mode (no world bits).
-    assert_eq!(report.sockets_ready.len(), 2);
-    for (ready, sock_path) in report
-        .sockets_ready
-        .iter()
-        .zip([&containerd_sock, &host_proxy_sock])
-    {
+    let exposed = session
+        .expose_unix_socket(containerd_sock.to_string_lossy(), 5001, 0o600)
+        .unwrap();
+    let mounted = session
+        .mount_unix_socket(host_proxy_sock.to_string_lossy(), 5002, 0o600)
+        .unwrap();
+    for (ready, sock_path) in [(exposed, &containerd_sock), (mounted, &host_proxy_sock)] {
         assert_eq!(ready.mode, 0o600);
         let meta = fs::symlink_metadata(sock_path).expect("stat bridged Unix socket");
         assert!(meta.file_type().is_socket(), "expected Unix socket inode");
@@ -804,8 +775,15 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     assert_eq!(harness.sockets.recorded().len(), 2);
 
     // Verify CAP_DAEMON side effects and Running lifecycle state.
-    let start_state = report.daemon_start_state.expect("daemon_start_state");
-    let status_state = report.daemon_status_state.expect("daemon_status_state");
+    let start_state = session
+        .daemon_start(
+            DaemonKind::Containerd,
+            containerd_sock.to_string_lossy(),
+            containerd_data.to_string_lossy(),
+            vec!["--log-level=info".to_owned()],
+        )
+        .unwrap();
+    let status_state = session.daemon_status(DaemonKind::Containerd).unwrap();
     assert!(start_state.pid >= 4100);
     assert_eq!(status_state.pid, start_state.pid);
     assert_eq!(status_state.state, DaemonLifecycle::Running);
@@ -813,53 +791,23 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     assert_eq!(harness.daemons.started()[0].kind, DaemonKind::Containerd);
 
     // -----------------------------------------------------------------------
-    // Step 6: CAP_MEMORY — active workload -> down -> 14s still hot ->
-    //         16s triggers drop_caches=1 & compact=true -> Warn host pressure
-    //         escalates to drop_caches=3 & sync_first=true
-    // -----------------------------------------------------------------------
-    let active_tick = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 1, 1_000)
-        .expect("active memory tick");
-    assert!(active_tick.reclaim_executed.is_none());
+    // Reclaim is explicit. Reading telemetry alone must leave guest caches intact.
+    let before = session.memory_stats().unwrap();
+    assert_eq!(before.available_kib, 1_048_576);
     assert!(harness.system.sysctl_writes().is_empty());
-
-    // Workload stops at t=10_000 -> starts 15s quiet grace.
-    let idle_start = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 0, 10_000)
-        .expect("idle start tick");
-    assert!(idle_start.reclaim_executed.is_none());
-
-    // At t=24_000 (+14s): still inside 15s quiet grace -> hot page cache untouched.
-    let grace_tick = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 0, 24_000)
-        .expect("14s quiet-grace tick");
-    assert!(grace_tick.reclaim_executed.is_none());
-    assert!(harness.system.sysctl_writes().is_empty());
-
-    // At t=26_000 (+16s): quiet grace expired -> page-cache reclaim (drop_caches=1, compact=true).
-    let quiet_reclaim_tick = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 0, 26_000)
-        .expect("16s post-grace reclaim tick");
-    let reclaim1 = quiet_reclaim_tick
-        .reclaim_executed
-        .expect("expected drop_caches=1 reclaim after 15s quiet grace");
-    assert!(!reclaim1.sync_first);
-    assert_eq!(reclaim1.drop_caches, 1);
-    assert!(reclaim1.compact);
-    assert!(reclaim1.reclaimed_kib > 0);
-    assert!(quiet_reclaim_tick.balloon_target_mib.is_some());
-
-    // At t=27_000 under Warn host pressure: escalates immediately to drop_caches=3 + sync_first.
-    let warn_tick = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Warn, 0, 27_000)
-        .expect("warn pressure escalation tick");
-    let reclaim3 = warn_tick
-        .reclaim_executed
-        .expect("expected drop_caches=3 escalation under Warn pressure");
-    assert!(reclaim3.sync_first);
-    assert_eq!(reclaim3.drop_caches, 3);
-    assert!(reclaim3.compact);
-    assert!(reclaim3.reclaimed_kib > 0);
+    let pages = session.memory_reclaim(false, 1, true).unwrap();
+    assert_eq!(pages.reclaimed_kib, 393_216);
+    assert_eq!(
+        pages.available_after_kib,
+        before.available_kib + pages.reclaimed_kib
+    );
+    assert_eq!(harness.system.sync_count(), 0);
+    let caches = session.memory_reclaim(true, 3, true).unwrap();
+    assert_eq!(caches.reclaimed_kib, 131_072 + 98_304);
+    assert_eq!(
+        session.memory_stats().unwrap().available_kib,
+        caches.available_after_kib
+    );
 
     let writes = harness.system.sysctl_writes();
     assert!(writes.contains(&("sys/vm/drop_caches".to_owned(), "1\n".to_owned())));
@@ -868,7 +816,7 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     assert!(harness.system.sync_count() >= 1);
 
     // -----------------------------------------------------------------------
-    // Step 7: CAP_FS_NOTIFY — invalidate real + deleted paths under mounted tag
+    // CAP_FS_NOTIFY — invalidate real + deleted paths under mounted tag
     // -----------------------------------------------------------------------
     fs::create_dir_all(workspace_mount.join("src")).expect("create workspace/src");
     fs::write(workspace_mount.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
@@ -878,11 +826,10 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     )
     .expect("write Cargo.toml");
 
-    let invalidated = supervisor
-        .notify_host_paths(
-            &mut session,
+    let invalidated = session
+        .invalidate_paths(
             "workspace",
-            &[
+            vec![
                 "src/main.rs".to_owned(),
                 "Cargo.toml".to_owned(),
                 "src/deleted.rs".to_owned(),
@@ -892,62 +839,15 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     assert_eq!(invalidated, 3);
 
     // -----------------------------------------------------------------------
-    // Step 8: CAP_POWER — idle 60s -> Frozen -> wake_on_activity -> SyncClock
-    // -----------------------------------------------------------------------
-    assert_eq!(
-        supervisor.tick_power(&mut session, 1, 100_000).unwrap(),
-        PowerState::Running
-    );
-    assert_eq!(
-        supervisor.tick_power(&mut session, 0, 101_000).unwrap(),
-        PowerState::Running
-    );
-    // 59.999s idle: still running.
-    assert_eq!(
-        supervisor.tick_power(&mut session, 0, 160_999).unwrap(),
-        PowerState::Running
-    );
-    assert!(!supervisor.is_vcpus_frozen());
-
-    let syncs_before_freeze = harness.system.sync_count();
-    // 60.000s idle: flushes dirty buffers, freezes vCPUs -> Frozen.
-    assert_eq!(
-        supervisor.tick_power(&mut session, 0, 161_000).unwrap(),
-        PowerState::Frozen
-    );
-    assert!(supervisor.is_vcpus_frozen());
-    assert_eq!(supervisor.freeze_count(), 1);
-    assert!(
-        harness.system.sync_count() > syncs_before_freeze,
-        "quiesce before freeze must flush guest buffers via sync"
-    );
-
-    // Incoming activity wakes VM, thaws vCPUs, and synchronizes guest wall clock.
+    // Synchronize the guest clock, then quiesce the daemon and shut down.
     let target_host_ns = 1_750_000_000_123_456_789_u64;
-    let synced_ns = supervisor
-        .wake_on_activity(&mut session, target_host_ns, 165_000)
-        .expect("wake_on_activity thaw + SyncClock");
-    assert_eq!(synced_ns, target_host_ns);
-    assert_eq!(supervisor.power_state(), PowerState::Running);
-    assert!(!supervisor.is_vcpus_frozen());
-    assert_eq!(supervisor.thaw_count(), 1);
-    assert_eq!(supervisor.last_activity_ms(), Some(165_000));
-    assert_eq!(supervisor.last_synced_guest_unix_ns(), Some(target_host_ns));
+    assert_eq!(session.sync_clock(target_host_ns).unwrap(), target_host_ns);
     assert_eq!(harness.system.clock_history(), vec![target_host_ns]);
-
-    // -----------------------------------------------------------------------
-    // Step 9: graceful_shutdown — daemon_quiesce -> Shutdown(sync_first: true)
-    //         -> agent thread exits cleanly
-    // -----------------------------------------------------------------------
-    supervisor
-        .graceful_shutdown(&mut session, DaemonKind::Containerd, 5_000)
-        .expect("graceful_shutdown");
-
-    assert!(!supervisor.is_bootstrapped());
-    let quiesce_state = supervisor
-        .last_quiesce_state()
-        .expect("recorded daemon quiesce state");
+    let quiesce_state = session
+        .daemon_quiesce(DaemonKind::Containerd, 5_000)
+        .unwrap();
     assert_eq!(quiesce_state.state, DaemonLifecycle::Stopped);
+    session.shutdown(true).unwrap();
 
     // Server thread must exit cleanly after sending ShuttingDown and running trigger_shutdown().
     harness.join_server();
@@ -961,9 +861,8 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
 }
 
 #[test]
-fn boot_and_bootstrap_rejects_session_missing_required_capabilities() {
+fn session_rejects_reclaim_without_memory_capability() {
     let harness = TestAgentHarness::start("owner-token-subset");
-    // Offer only CAP_BOOTSTRAP during Hello; plan requires ALL_CAPABILITIES by default.
     let mut session = Session::offer(
         &harness.client,
         Duration::from_secs(5),
@@ -972,634 +871,45 @@ fn boot_and_bootstrap_rejects_session_missing_required_capabilities() {
     )
     .expect("subset capability handshake");
 
-    let mut supervisor = VmmSupervisor::default();
-    let plan = BootstrapPlan::new().with_owner_token("owner-token-subset");
-    let err = supervisor
-        .boot_and_bootstrap(&mut session, &plan)
-        .expect_err("must reject session missing required v2 capabilities");
-
+    assert_eq!(session.capabilities, CAP_BOOTSTRAP);
     assert!(matches!(
-        err,
-        VmmError::MissingCapability {
-            required: ALL_CAPABILITIES,
-            negotiated: CAP_BOOTSTRAP,
-        }
+        session.memory_reclaim(true, 3, true),
+        Err(hack_vm_protocol::Error::Invalid)
     ));
-    assert!(!supervisor.is_bootstrapped());
-}
-
-#[test]
-fn boot_and_bootstrap_fails_closed_on_owner_token_mismatch() {
-    let harness = TestAgentHarness::start("expected-owner-token");
-    let mut session =
-        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
-
-    let mount_path = harness.root.join("mnt/should-not-mount");
-    let mut supervisor = VmmSupervisor::default();
-    let plan = BootstrapPlan::new()
-        .with_owner_token("wrong-owner-token")
-        .add_mount("workspace", mount_path.to_string_lossy(), false);
-
-    let err = supervisor
-        .boot_and_bootstrap(&mut session, &plan)
-        .expect_err("wrong owner token must fail closed");
-
-    assert!(matches!(
-        err,
-        VmmError::Protocol {
-            context: "verifying guest owner token",
-            ..
-        }
-    ));
-    assert!(!supervisor.is_bootstrapped());
-    assert!(
-        harness.bootstrap.mounts().is_empty(),
-        "mounts must not execute after owner verification fails"
-    );
-}
-
-#[test]
-fn warm_restart_before_quiet_grace_preserves_hot_page_cache_over_live_agent() {
-    let harness = TestAgentHarness::start("owner-token-warm");
-    let mut session =
-        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
-
-    let mut supervisor = VmmSupervisor::default();
-
-    // Idle starts at t=10_000, warm restart arrives at t=22_000 (+12s < 15s grace).
-    let t1 = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 0, 10_000)
-        .unwrap();
-    assert!(t1.reclaim_executed.is_none());
-
-    let t2 = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 1, 22_000)
-        .unwrap();
-    assert!(t2.reclaim_executed.is_none());
-
-    // Even at t=30_000, active workload keeps hot page cache untouched.
-    let t3 = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 1, 30_000)
-        .unwrap();
-    assert!(t3.reclaim_executed.is_none());
     assert!(harness.system.sysctl_writes().is_empty());
+    assert_eq!(harness.system.sync_count(), 0);
+    session.verify_owner("owner-token-subset").unwrap();
 }
 
 #[test]
-fn supervisor_dispatches_live_control_socket_on_scale_up_reclaim_freeze_and_thaw() {
-    use hack_vmm::control_client::{ControlCallRecord, MockControlClient};
-
-    let harness = TestAgentHarness::start("owner-token-control");
-    let mut session =
-        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
-
-    let vm_cfg = VmConfig::builder()
-        .initial_vcpus(2)
-        .max_vcpus(4)
-        .initial_memory_mib(2048)
-        .max_memory_mib(6144)
-        .build()
-        .unwrap();
-    let power_cfg = PowerControllerConfig {
-        idle_freeze_delay_ms: 10_000,
-        quiesce_timeout_ms: 2_000,
-    };
-    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, power_cfg);
-    let control = MockControlClient::new(2048, 2);
-
-    // 1. Force guest low available memory while a workload is active -> scale up RAM + vCPUs.
-    {
-        let mut mem = harness.system.mem.lock().unwrap();
-        mem.available_kib = 128 * 1024; // 128 MiB < 256 MiB low-available watermark
-    }
-    harness.system.flush_meminfo();
-
-    let scale_up = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            1,
-            1_000,
-        )
-        .expect("scale-up tick");
-    assert_eq!(scale_up.active_memory_mib, 2560);
-    assert_eq!(scale_up.online_vcpus, 4);
-    assert_eq!(
-        scale_up
-            .control_memory_reply
-            .as_ref()
-            .and_then(|r| r.memory_mib),
-        Some(2560)
-    );
-    assert_eq!(
-        scale_up.control_vcpu_reply.as_ref().and_then(|r| r.vcpus),
-        Some(4)
-    );
-    assert_eq!(control.current_memory_mib(), 2560);
-    assert_eq!(control.current_vcpus(), 4);
-
-    // 2. Restore plenty of available memory + idle past quiet grace -> reclaim + shrink RAM + vCPUs.
-    {
-        let mut mem = harness.system.mem.lock().unwrap();
-        mem.available_kib = 1_536 * 1024;
-        mem.cached_kib = 512 * 1024;
-    }
-    harness.system.flush_meminfo();
-
-    let _grace_start = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            0,
-            2_000,
-        )
-        .expect("grace start tick");
-    let reclaim = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            0,
-            17_000,
-        )
-        .expect("post-grace reclaim tick");
-    assert!(reclaim.reclaim_executed.is_some());
-    assert!(reclaim.active_memory_mib < 2560);
-    assert_eq!(reclaim.online_vcpus, 2);
-    assert_eq!(
-        control.current_memory_mib(),
-        u64::from(reclaim.active_memory_mib)
-    );
-    assert_eq!(control.current_vcpus(), 2);
-
-    // 3. Idle freeze dispatches control-socket pause().
-    assert_eq!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 20_000)
-            .unwrap(),
-        PowerState::Running
-    );
-    assert!(!control.is_paused());
-    assert_eq!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 30_000)
-            .unwrap(),
-        PowerState::Frozen
-    );
-    assert!(control.is_paused());
-    assert!(supervisor.is_vcpus_frozen());
-
-    // 4. Wake on activity dispatches control-socket resume() + CAP_POWER SyncClock.
-    let wake_ns = 1_765_000_001_000_000_000u64;
-    let synced = supervisor
-        .wake_on_activity_with_control(&mut session, Some(&control), wake_ns, 35_000)
-        .unwrap();
-    assert_eq!(synced, wake_ns);
-    assert!(!control.is_paused());
-    assert_eq!(supervisor.power_state(), PowerState::Running);
-
-    // 5. Snapshot flushes guest buffers and calls control.snapshot(dir).
-    let snap_dir = harness.root.join("snap-live");
-    let snap_reply = supervisor
-        .snapshot_vm(&mut session, Some(&control), &snap_dir)
-        .expect("snapshot_vm");
-    assert!(snap_reply.ok);
-    assert_eq!(control.snapshots(), vec![snap_dir.clone()]);
-
-    let calls = control.calls();
-    assert!(calls.contains(&ControlCallRecord::ResizeMemoryMib { target_mib: 2560 }));
-    assert!(calls.contains(&ControlCallRecord::ResizeVcpus { target_vcpus: 4 }));
-    assert!(calls.contains(&ControlCallRecord::ResizeVcpus { target_vcpus: 2 }));
-    assert!(calls.contains(&ControlCallRecord::Pause));
-    assert!(calls.contains(&ControlCallRecord::Resume));
-    assert!(calls.contains(&ControlCallRecord::Snapshot { dir: snap_dir }));
-}
-
-#[test]
-fn supervisor_dispatches_over_real_unix_control_socket_listener() {
-    use hack_vmm::control_client::{
-        ControlCommand, ControlProtocol, ControlReply, ControlSocketClient,
-    };
-    use std::io::{BufRead, BufReader, Write};
-
-    let harness = TestAgentHarness::start("owner-token-real-ctl");
-    let mut session =
-        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
-
-    let ctl_path = harness.root.join("live-ctl.sock");
-    let listener = UnixListener::bind(&ctl_path).expect("bind live control socket");
-    let observed = Arc::new(Mutex::new(Vec::<ControlCommand>::new()));
-    let srv_observed = Arc::clone(&observed);
-
-    // This JSON fixture implements the full supervisor contract, including
-    // active memory and online vCPU targets unavailable on pinned libkrun.
-    let ctl_server = thread::spawn(move || {
-        for _ in 0..4 {
-            let (mut stream, _) = listener.accept().expect("accept control connection");
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("read control json");
-            let cmd: ControlCommand = serde_json::from_str(&line).expect("parse control json");
-            srv_observed.lock().unwrap().push(cmd.clone());
-
-            let reply = match cmd {
-                ControlCommand::ResizeMemory { target_mib } => {
-                    ControlReply::ok("resized").with_memory_mib(u64::from(target_mib))
-                }
-                ControlCommand::ResizeVcpus { target_vcpus } => {
-                    ControlReply::ok("resized").with_vcpus(target_vcpus)
-                }
-                ControlCommand::Pause => ControlReply::ok("paused"),
-                ControlCommand::Resume => ControlReply::ok("resumed"),
-                _ => ControlReply::ok("ok"),
-            };
-            let mut bytes = serde_json::to_vec(&reply).unwrap();
-            bytes.push(b'\n');
-            stream.write_all(&bytes).expect("write control reply");
-        }
-    });
-
-    let client = Arc::new(
-        ControlSocketClient::new(&ctl_path)
-            .expect("valid control socket path")
-            .with_protocol(ControlProtocol::JsonLines)
-            .with_timeout(Duration::from_secs(2))
-            .unwrap(),
-    );
-
-    let vm_cfg = VmConfig::builder()
-        .initial_vcpus(2)
-        .max_vcpus(4)
-        .initial_memory_mib(2048)
-        .max_memory_mib(6144)
-        .build()
-        .unwrap();
-    let power_cfg = PowerControllerConfig {
-        idle_freeze_delay_ms: 5_000,
-        quiesce_timeout_ms: 1_000,
-    };
-    let mut supervisor =
-        VmmSupervisor::from_vm_config(&vm_cfg, power_cfg).with_control_transport(client);
-    assert!(supervisor.has_control_transport());
-
-    // Trigger scale-up (ResizeMemory + ResizeVcpus) via attached control transport.
-    {
-        let mut mem = harness.system.mem.lock().unwrap();
-        mem.available_kib = 64 * 1024;
-    }
-    harness.system.flush_meminfo();
-    let up = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 1, 1_000)
-        .expect("live unix scale-up");
-    assert_eq!(up.active_memory_mib, 2560);
-    assert_eq!(up.online_vcpus, 4);
-
-    // Trigger idle freeze (Pause) and activity wake (Resume).
-    supervisor
-        .tick_power(&mut session, 0, 10_000)
-        .expect("idle start");
-    assert_eq!(
-        supervisor
-            .tick_power(&mut session, 0, 15_000)
-            .expect("idle freeze"),
-        PowerState::Frozen
-    );
-    let wake_ns = 1_765_000_002_000_000_000u64;
-    assert_eq!(
-        supervisor
-            .wake_on_activity(&mut session, wake_ns, 16_000)
-            .expect("wake"),
-        wake_ns
-    );
-
-    ctl_server.join().expect("control server finished");
-    assert_eq!(
-        *observed.lock().unwrap(),
-        vec![
-            ControlCommand::ResizeMemory { target_mib: 2560 },
-            ControlCommand::ResizeVcpus { target_vcpus: 4 },
-            ControlCommand::Pause,
-            ControlCommand::Resume,
-        ]
-    );
-}
-
-#[test]
-fn power_control_failures_do_not_strand_state_and_recover_independently() {
-    use hack_vmm::control_client::{ControlCallRecord, MockControlClient};
-
-    let harness = TestAgentHarness::start("owner-token-power-recovery");
-    let mut session =
-        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
-
-    let vm_cfg = VmConfig::default();
-    let power_cfg = PowerControllerConfig {
-        idle_freeze_delay_ms: 5_000,
-        quiesce_timeout_ms: 2_000,
-    };
-    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, power_cfg);
-    let control = MockControlClient::new(2048, 2);
-
-    // 1. Pause failure must keep state in Quiescing (not Frozen) and retry cleanly.
-    assert_eq!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 1_000)
-            .unwrap(),
-        PowerState::Running
-    );
-    control.inject_error("pause", "transient control socket busy");
-    let pause_err = supervisor
-        .tick_power_with_control(&mut session, Some(&control), 0, 6_000)
-        .expect_err("pause failure must propagate");
-    assert!(matches!(
-        pause_err,
-        VmmError::ControlSocket {
-            operation: "pause",
-            ..
-        }
-    ));
-    assert_eq!(supervisor.power_state(), PowerState::Quiescing);
-    assert!(!supervisor.is_vcpus_frozen());
-    assert!(!control.is_paused());
-
-    // Clear pause error -> next idle tick retries pause and commits Frozen.
-    control.clear_error("pause");
-    assert_eq!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 6_100)
-            .unwrap(),
-        PowerState::Frozen
-    );
-    assert!(supervisor.is_vcpus_frozen());
-    assert!(control.is_paused());
-
-    // 2. Resume failure must stay Frozen and MUST NOT return host/stale timestamp.
-    let stale_ns = 1_765_000_010_000_000_000u64;
-    control.inject_error("resume", "hypervisor vcpu resume failed");
-    let resume_err = supervisor
-        .wake_on_activity_with_control(&mut session, Some(&control), stale_ns, 7_000)
-        .expect_err("resume failure must fail closed");
-    assert!(matches!(
-        resume_err,
-        VmmError::ControlSocket {
-            operation: "resume",
-            ..
-        }
-    ));
-    assert_eq!(supervisor.power_state(), PowerState::Frozen);
-    assert!(supervisor.is_vcpus_frozen());
-    assert_eq!(supervisor.last_synced_guest_unix_ns(), None);
-
-    // Clear resume error -> next wake succeeds and returns confirmed guest timestamp.
-    control.clear_error("resume");
-    let wake_ns_1 = 1_765_000_020_000_000_000u64;
-    assert_eq!(
-        supervisor
-            .wake_on_activity_with_control(&mut session, Some(&control), wake_ns_1, 7_100)
-            .expect("wake retry after resume recovery must succeed"),
-        wake_ns_1
-    );
-    assert_eq!(supervisor.power_state(), PowerState::Running);
-    assert!(!supervisor.is_vcpus_frozen());
-    assert_eq!(supervisor.last_synced_guest_unix_ns(), Some(wake_ns_1));
-
-    // 3. Clock-sync failure after resume succeeds leaves state in Thawing and
-    // fails closed; subsequent wake retries ONLY SyncClock (no duplicate Resume).
-    assert_eq!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 20_000)
-            .unwrap(),
-        PowerState::Running
-    );
-    assert_eq!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 25_000)
-            .unwrap(),
-        PowerState::Frozen
-    );
-
-    let resumes_before_clock_fail = control
-        .calls()
-        .iter()
-        .filter(|c| matches!(c, ControlCallRecord::Resume))
-        .count();
-    harness.system.set_fail_clock_sync(true);
-    let failed_sync_ns = 1_765_000_030_000_000_000u64;
-    let sync_err = supervisor
-        .wake_on_activity_with_control(&mut session, Some(&control), failed_sync_ns, 26_000)
-        .expect_err("clock sync failure must fail closed and never return stale/host timestamp");
-    assert!(matches!(
-        sync_err,
-        VmmError::Protocol {
-            context: "synchronizing guest clock after thaw",
-            ..
-        }
-    ));
-    assert_eq!(
-        supervisor.power_state(),
-        PowerState::Thawing {
-            sync_clock_ns: failed_sync_ns,
-        }
-    );
-    assert!(!supervisor.is_vcpus_frozen());
-    assert!(!control.is_paused());
-    // Stale previous timestamp must NOT have been overwritten by the failed attempt.
-    assert_eq!(supervisor.last_synced_guest_unix_ns(), Some(wake_ns_1));
-
-    // Clear clock-sync failure -> retry runs ONLY SyncClock with fresh timestamp,
-    // without issuing another Resume call.
-    harness.system.set_fail_clock_sync(false);
-    let fresh_sync_ns = 1_765_000_040_000_000_000u64;
-    assert_eq!(
-        supervisor
-            .wake_on_activity_with_control(&mut session, Some(&control), fresh_sync_ns, 26_500)
-            .expect("clock-sync retry must complete wake"),
-        fresh_sync_ns
-    );
-    assert_eq!(supervisor.power_state(), PowerState::Running);
-    assert_eq!(supervisor.last_synced_guest_unix_ns(), Some(fresh_sync_ns));
-    let resumes_after_clock_retry = control
-        .calls()
-        .iter()
-        .filter(|c| matches!(c, ControlCallRecord::Resume))
-        .count();
-    assert_eq!(
-        resumes_after_clock_retry,
-        resumes_before_clock_fail + 1,
-        "clock-sync retry must not send a duplicate Resume"
-    );
-
-    // 4. Activity arriving after a failed pause reconciles cleanly via Resume + SyncClock.
-    assert_eq!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 40_000)
-            .unwrap(),
-        PowerState::Running
-    );
-    control.inject_error("pause", "ambiguous pause transport timeout");
-    assert!(
-        supervisor
-            .tick_power_with_control(&mut session, Some(&control), 0, 45_000)
-            .is_err()
-    );
-    assert_eq!(supervisor.power_state(), PowerState::Quiescing);
-    control.clear_error("pause");
-    let reconcile_ns = 1_765_000_050_000_000_000u64;
-    assert_eq!(
-        supervisor
-            .wake_on_activity_with_control(&mut session, Some(&control), reconcile_ns, 45_500)
-            .expect("activity after ambiguous pause must reconcile to Running"),
-        reconcile_ns
-    );
-    assert_eq!(supervisor.power_state(), PowerState::Running);
-}
-
-#[test]
-fn memory_and_vcpu_partial_failures_preserve_applied_state_and_retry() {
-    use hack_vmm::control_client::MockControlClient;
-
-    let harness = TestAgentHarness::start("owner-token-mem-partial");
-    let mut session =
-        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
-
-    let vm_cfg = VmConfig::builder()
-        .initial_vcpus(2)
-        .max_vcpus(4)
-        .initial_memory_mib(2048)
-        .max_memory_mib(6144)
-        .build()
-        .unwrap();
-    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, PowerControllerConfig::default());
-    let control = MockControlClient::new(2048, 2);
-
-    // Force guest low-available-memory pressure while active.
-    {
-        let mut mem = harness.system.mem.lock().unwrap();
-        mem.available_kib = 128 * 1024;
-    }
-    harness.system.flush_meminfo();
-
-    // 1. Memory resize failure must leave applied memory & vCPUs unchanged.
-    control.inject_error("resize_memory_mib", "balloon busy");
-    let err = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            1,
-            1_000,
-        )
-        .expect_err("memory resize failure must surface");
-    assert!(matches!(
-        err,
-        VmmError::ControlSocket {
-            operation: "resize_memory_mib",
-            ..
-        }
-    ));
-    assert_eq!(supervisor.memory_controller().active_memory_mib(), 2048);
-    assert_eq!(supervisor.memory_controller().online_vcpus(), 2);
-
-    // 2. Partial success: memory resize succeeds (2560 MiB), vCPU scale fails.
-    control.clear_error("resize_memory_mib");
-    control.inject_error("resize_vcpus", "vcpu hotplug temporarily unavailable");
-    let err = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            1,
-            1_500,
-        )
-        .expect_err("vcpu scale failure must surface");
-    assert!(matches!(
-        err,
-        VmmError::ControlSocket {
-            operation: "resize_vcpus",
-            ..
-        }
-    ));
-    // Memory resize WAS committed, while vCPU count remains at applied 2.
-    assert_eq!(supervisor.memory_controller().active_memory_mib(), 2560);
-    assert_eq!(supervisor.memory_controller().online_vcpus(), 2);
-    assert_eq!(control.current_memory_mib(), 2560);
-    assert_eq!(control.current_vcpus(), 2);
-
-    // 3. Clear vCPU error -> next tick commits vCPU scale-up to 4 cleanly.
-    control.clear_error("resize_vcpus");
-    let recovered_up = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            1,
-            2_000,
-        )
-        .expect("retry after vcpu failure must succeed");
-    assert_eq!(recovered_up.online_vcpus, 4);
-    assert_eq!(control.current_vcpus(), 4);
-
-    // 4. Reclaim failure after quiet grace must not commit reclaim cooldown or shrink balloon.
-    {
-        let mut mem = harness.system.mem.lock().unwrap();
-        mem.available_kib = 1_536 * 1024;
-        mem.cached_kib = 512 * 1024;
-    }
-    harness.system.flush_meminfo();
-    supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            0,
-            10_000,
-        )
-        .expect("start quiet grace");
-
-    let active_before_reclaim = supervisor.memory_controller().active_memory_mib();
+fn failed_guest_operations_leave_the_session_usable() {
+    let harness = TestAgentHarness::start("owner-token-retry");
+    let mut session = Session::ready(&harness.client, Duration::from_secs(5)).unwrap();
     harness.system.set_fail_sysctl(true);
-    let reclaim_err = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            0,
-            26_000,
-        )
-        .expect_err("reclaim sysctl failure must surface");
     assert!(matches!(
-        reclaim_err,
-        VmmError::Protocol {
-            context: "executing guest memory reclaim",
-            ..
-        }
+        session.memory_reclaim(false, 1, true),
+        Err(hack_vm_protocol::Error::Invalid)
     ));
-    assert_eq!(
-        supervisor.memory_controller().active_memory_mib(),
-        active_before_reclaim
-    );
-    assert_eq!(supervisor.memory_controller().last_reclaim_ms(), None);
-
-    // Clear sysctl error -> immediate next tick (no cooldown penalty!) succeeds.
+    assert!(harness.system.sysctl_writes().is_empty());
     harness.system.set_fail_sysctl(false);
-    let recovered_reclaim = supervisor
-        .tick_memory_with_control(
-            &mut session,
-            Some(&control),
-            HostMemoryPressure::Normal,
-            0,
-            26_100,
-        )
-        .expect("reclaim retry must succeed immediately");
-    assert!(recovered_reclaim.reclaim_executed.is_some());
-    assert!(recovered_reclaim.active_memory_mib < active_before_reclaim);
-    assert_eq!(recovered_reclaim.online_vcpus, 2);
-    assert_eq!(
-        supervisor.memory_controller().last_reclaim_ms(),
-        Some(26_100)
+    assert!(
+        session
+            .memory_reclaim(false, 1, true)
+            .unwrap()
+            .reclaimed_kib
+            > 0
     );
+
+    let target = 1_750_000_000_123_456_789;
+    harness.system.set_fail_clock_sync(true);
+    assert!(matches!(
+        session.sync_clock(target),
+        Err(hack_vm_protocol::Error::Invalid)
+    ));
+    assert!(harness.system.clock_history().is_empty());
+    harness.system.set_fail_clock_sync(false);
+    assert_eq!(session.sync_clock(target).unwrap(), target);
+    assert_eq!(harness.system.clock_history(), vec![target]);
 }
 
 fn unpack_newc_cpio(bytes: &[u8], dest_root: &Path) {
@@ -1700,90 +1010,11 @@ fn initramfs_embedded_owner_token_verifies_via_agent_production_path() {
     let mut session =
         Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
 
-    // 1. Wrong owner token fails closed.
-    let mut supervisor = VmmSupervisor::default();
-    let bad_plan = BootstrapPlan::new().with_owner_token("wrong-owner-token");
-    let err = supervisor
-        .boot_and_bootstrap(&mut session, &bad_plan)
-        .expect_err("wrong owner token must fail against unpacked initramfs");
     assert!(matches!(
-        err,
-        VmmError::Protocol {
-            context: "verifying guest owner token",
-            ..
-        }
+        session.verify_owner("wrong-owner-token"),
+        Err(hack_vm_protocol::Error::Invalid)
     ));
-
-    // 2. Matching embedded owner token verifies cleanly over VerifyOwner RPC.
-    let good_plan = BootstrapPlan::new().with_owner_token(expected_token);
-    let boot_report = supervisor
-        .boot_and_bootstrap(&mut session, &good_plan)
-        .expect("embedded initramfs owner token must verify via agent production path");
-    assert!(boot_report.owner_detail.is_some());
-    assert!(supervisor.is_bootstrapped());
-}
-
-#[test]
-fn supervisor_without_control_transport_never_fabricates_resize_or_freeze_state() {
-    use hack_vmm::control_client::MockControlClient;
-
-    let harness = TestAgentHarness::start("owner-token-no-ctrl");
-    let mut session =
-        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
-
-    let vm_cfg = VmConfig::builder()
-        .initial_vcpus(2)
-        .max_vcpus(4)
-        .initial_memory_mib(2048)
-        .max_memory_mib(6144)
-        .build()
-        .unwrap();
-    let power_cfg = PowerControllerConfig {
-        idle_freeze_delay_ms: 5_000,
-        quiesce_timeout_ms: 1_000,
-    };
-    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, power_cfg);
-    assert!(!supervisor.has_control_transport());
-
-    // 1. Trigger scale-up pressure with NO control transport attached:
-    //    must not commit fictional balloon or vCPU targets.
-    {
-        let mut mem = harness.system.mem.lock().unwrap();
-        mem.available_kib = 64 * 1024;
-    }
-    harness.system.flush_meminfo();
-    let initial_balloon = supervisor.memory_controller().current_balloon_mib();
-    let initial_vcpus = supervisor.memory_controller().online_vcpus();
-    let mem_tick = supervisor
-        .tick_memory(&mut session, HostMemoryPressure::Normal, 1, 1_000)
-        .expect("memory tick without control transport succeeds without faking host actions");
-    assert!(mem_tick.balloon_target_mib.is_none());
-    assert!(mem_tick.vcpu_target.is_none());
-    assert!(mem_tick.control_memory_reply.is_none());
-    assert!(mem_tick.control_vcpu_reply.is_none());
-    assert_eq!(mem_tick.current_balloon_mib, initial_balloon);
-    assert_eq!(mem_tick.online_vcpus, initial_vcpus);
-
-    // 2. Trigger idle freeze with NO control transport attached:
-    //    must fail closed rather than falsely claiming Frozen/vcpus_frozen.
-    assert_eq!(
-        supervisor.tick_power(&mut session, 0, 10_000).unwrap(),
-        PowerState::Running
-    );
-    let freeze_err = supervisor
-        .tick_power(&mut session, 0, 15_000)
-        .expect_err("freeze without control transport must fail closed");
-    assert!(matches!(freeze_err, VmmError::Supervisor { .. }));
-    assert!(!supervisor.is_vcpus_frozen());
-    assert_eq!(supervisor.freeze_count(), 0);
-    assert_ne!(supervisor.power_state(), PowerState::Frozen);
-
-    // 3. Once a control transport IS supplied, pending freeze completes cleanly.
-    let ctrl = MockControlClient::new(2048, 2);
-    let frozen = supervisor
-        .tick_power_with_control(&mut session, Some(&ctrl), 0, 16_000)
-        .expect("pending freeze succeeds once control transport is supplied");
-    assert_eq!(frozen, PowerState::Frozen);
-    assert!(supervisor.is_vcpus_frozen());
-    assert_eq!(supervisor.freeze_count(), 1);
+    session
+        .verify_owner(expected_token)
+        .expect("verify embedded owner token");
 }

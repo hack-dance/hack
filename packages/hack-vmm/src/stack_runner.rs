@@ -8629,6 +8629,7 @@ mod tests {
 
         assert_eq!(vm_cfg.initial_vcpus, 2);
         assert_eq!(vm_cfg.initial_memory_mib, 512);
+        assert_eq!(vm_cfg.max_memory_mib, vm_cfg.initial_memory_mib);
         assert_eq!(vm_cfg.disks.len(), 2);
         assert_eq!(vm_cfg.shares.len(), 1);
         assert_eq!(vm_cfg.vsock_bridges.len(), 3);

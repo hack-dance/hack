@@ -8,6 +8,7 @@ const SCRIPT = "packages/runtime-core/src/provider/guest-memory-return.sh";
 const IDLE_STAT = "cpu  100 0 100 100000 0 0 0 0 0 0\n";
 
 type Paths = {
+  readonly fadvise: string;
   readonly order: string;
   readonly compact: string;
   readonly stat: string;
@@ -37,6 +38,7 @@ async function run(opts: {
   // Every stand-in must replace exactly one place in the script. A target that is no
   // longer there would leave the script pointing at the real system file.
   const swaps: readonly (readonly [string, string])[] = [
+    ["/usr/bin/fadvise", `"${opts.paths.fadvise}"`],
     [
       "order_file=/sys/module/page_reporting/parameters/page_reporting_order",
       `order_file=${opts.paths.order}`,
@@ -151,6 +153,7 @@ async function run(opts: {
 async function fixture(): Promise<{ root: string; paths: Paths }> {
   const root = await mkdtemp(join(tmpdir(), "hack-guest-memory-"));
   const paths = {
+    fadvise: join(root, "fadvise"),
     order: join(root, "order"),
     compact: join(root, "compact"),
     stat: join(root, "stat"),
@@ -264,10 +267,18 @@ test("another pool's guest or a later boot is left untouched", async () => {
   }
 });
 
-test("a second start in the same boot does nothing", async () => {
+test("engine page advice is boot-bound, once only and best effort", async () => {
   const { root, paths } = await fixture();
   try {
+    const calls = join(root, "calls");
+    await writeFile(
+      paths.fadvise,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\nexit 1\n`,
+      { mode: 0o755 }
+    );
+    await run({ paths, quietTicks: 10, identity: ["owner-token", "stale"] });
     const first = await run({ paths, quietTicks: 10 });
+    expect(first.exitCode).toBe(0);
     expect(first.stdout).toBe(
       "memory-return-v1 order=2 compaction=done windows=2\n"
     );
@@ -276,6 +287,11 @@ test("a second start in the same boot does nothing", async () => {
     expect(second.exitCode).toBe(0);
     expect(second.stdout).toBe("");
     expect(await readFile(paths.compact, "utf8")).toBe("");
+    expect((await readFile(calls, "utf8")).trim().split("\n")).toEqual([
+      "-a dontneed /opt/hack-engine/dockerd",
+      "-a dontneed /opt/hack-engine/containerd",
+      "-a dontneed /opt/hack-engine/docker",
+    ]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

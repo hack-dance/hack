@@ -45,6 +45,13 @@ if ! (set -C; : > "$marker_file") 2>/dev/null; then
   exit 0
 fi
 
+# Boot hashes all of dockerd and runs the Docker CLI to check readiness. Ask
+# Linux to evict only unused clean pages of these read-only engine files, once
+# per boot. Mapped daemon pages stay resident. No pool-wide cache drop.
+for name in dockerd containerd docker; do
+  /usr/bin/fadvise -a dontneed "/opt/hack-engine/$name" 2>/dev/null || :
+done
+
 order=unavailable
 if test -w "$order_file"; then
   if (printf '2\n' > "$order_file") 2>/dev/null; then

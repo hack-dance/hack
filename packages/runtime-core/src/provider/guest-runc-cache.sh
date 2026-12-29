@@ -42,6 +42,9 @@ done
 mount -o remount,ro "$cache"
 for name in runc docker-init; do
  path=/opt/hack-engine/$name
+ # Release the original read-only share's cached pages before the verified
+ # tmpfs copy hides it. Advice is optional and never targets the copy.
+ /usr/bin/fadvise -a dontneed "$path" 2>/dev/null || :
  mount --bind "$cache/$name" "$path"
  mount -o remount,bind,ro "$path"
  test "$(findmnt -n -o FSTYPE --mountpoint "$path")" = tmpfs

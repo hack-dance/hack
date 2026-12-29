@@ -170,6 +170,7 @@ impl RecoveryError {
 pub struct HackApp {
     pub(crate) model: AppModel,
     pub(crate) source: Arc<dyn Source>,
+    pub(crate) compose_view: crate::sidebar_view::inventory::ComposeView,
     pub(crate) logs: crate::logs_view::LogsPane,
     pub(crate) tab: usize,
     pub(crate) config: crate::config_view::ConfigPane,
@@ -338,6 +339,7 @@ impl HackApp {
         let mut this = Self {
             model: AppModel::new(),
             source,
+            compose_view: Default::default(),
             logs,
             tab: 0,
             config: Default::default(),
@@ -612,8 +614,14 @@ impl HackApp {
         let previous_root = self.selected_root();
         let runtime_before = self.model.selected_runtime_target();
         let had_service = self.model.selected_service().is_some();
+        let previous_cli = self.model.snapshot().map(|s| s.cli_version.clone());
         if !self.model.finish_refresh(token, snap) {
             return false;
+        }
+        if !self.empty_preview()
+            || previous_cli.as_ref() != self.model.snapshot().map(|s| &s.cli_version)
+        {
+            self.compose_view = Default::default();
         }
         // hackd changed under the stored card (stopped, started, another
         // version): read it again while the pane shows it, else forget it so
@@ -1480,6 +1488,7 @@ impl HackApp {
         if before != after {
             self.clear_selected_service();
             self.model.source_changed();
+            self.compose_view = Default::default();
             let cli = after.map(|install| install.path);
             self.config.switch_cli(cli.clone());
             self.parked_config.switch_cli(cli);
@@ -1643,6 +1652,9 @@ impl HackApp {
             }
             Phase::Ready => {
                 projects = projects.child(self.project_tree(list, ui, cx));
+            }
+            Phase::Empty if self.empty_preview() => {
+                projects = projects.child(self.compose_sidebar(ui, cx));
             }
             Phase::Empty
             | Phase::CliMissing
@@ -2561,6 +2573,14 @@ impl Render for HackApp {
                 &ui,
             )
             .into_any_element(),
+            Phase::Empty if self.empty_preview() => empty_pane(
+                Glyph::Folder,
+                "No projects in this preview",
+                "Check the Compose list in the sidebar to find your existing projects.",
+                None,
+                &ui,
+            )
+            .into_any_element(),
             Phase::Empty => empty_pane(
                 Glyph::Folder,
                 "No projects yet",
@@ -3154,8 +3174,9 @@ mod window_tests {
 
     /// Fixture data, with `storefront` native: `listing` leaves it pending,
     /// `native_ps` reports it stopped. Records every read, in order.
+    #[derive(Clone, Default)]
     struct Listing {
-        calls: Mutex<Vec<String>>,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl Listing {
@@ -3176,6 +3197,38 @@ mod window_tests {
     }
 
     impl Source for Listing {
+        fn cli_choice(&self) -> Option<hack_desktop_core::cli_choice::Choice> {
+            use hack_desktop_core::cli_choice::{Channel, Choice, Install};
+            Some(Choice::pick(
+                vec![Install {
+                    name: "hack-next".into(),
+                    channel: Channel::Prerelease,
+                    path: "/tools/hack-next".into(),
+                }],
+                None,
+            ))
+        }
+
+        fn pinned(&self) -> Option<Arc<dyn Source>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn compose_inventory(
+            &self,
+        ) -> Option<hack_desktop_core::source::compose_inventory::Inventory> {
+            use hack_desktop_core::source::compose_inventory::{Inventory, Item};
+            self.log("compose");
+            Some(Inventory {
+                rows: vec![Item {
+                    name: "outside".into(),
+                    status: "Running",
+                    registered: true,
+                }],
+                missing: 0,
+                runtime_ok: true,
+            })
+        }
+
         fn use_cli(&self, path: &Path) -> Result<(), String> {
             assert_eq!(path, Path::new("/tools/hack-next"));
             let mut calls = self.calls.lock().unwrap();
@@ -3312,10 +3365,61 @@ mod window_tests {
     }
 
     #[test]
+    fn the_empty_preview_offers_a_separate_compose_snapshot() {
+        use crate::sidebar_view::inventory::ComposeView;
+        use gpui_kit::test::TestWindowExt as _;
+        let source = Arc::new(Listing::default());
+        let (mut cx, handle, app) = window(source.clone());
+        let mut empty = fixtures::snapshot(Fixture::Empty).unwrap();
+        empty.daemon_compatible = Some(true);
+        let action = "check-compose-inventory";
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(action).is_none());
+            app.update(cx, |a, cx| {
+                let token = a.model.begin_refresh();
+                assert!(a.apply_refresh(token, Ok(empty.clone()), cx));
+            });
+            window.render_frame(cx);
+            let button = window.find(action);
+            assert_eq!(button.role(), Some(gpui_kit::Role::Button));
+            assert_eq!(button.label(), Some("Check Compose"));
+            assert!(!source.calls.lock().unwrap().iter().any(|x| x == "compose"));
+            window.click(action, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                assert!(
+                    matches!(&a.compose_view, ComposeView::Ready(items) if items.rows.len()==1)
+                );
+                assert_eq!(
+                    source
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|x| x.as_str() == "compose")
+                        .count(),
+                    1
+                );
+                assert!(a.model.selected_key().is_none());
+                assert!(a.model.snapshot().unwrap().projects.projects.is_empty());
+                let token = a.model.begin_refresh();
+                assert!(a.apply_refresh(token, Ok(empty.clone()), cx));
+                assert!(matches!(a.compose_view, ComposeView::Ready(_)));
+                empty.cli_version = "5.0.0-next.999".into();
+                let token = a.model.begin_refresh();
+                assert!(a.apply_refresh(token, Ok(empty), cx));
+                assert!(matches!(a.compose_view, ComposeView::Idle));
+            })
+        });
+    }
+
+    #[test]
     fn a_retry_can_save_the_same_cli_without_resetting_the_daemon_error() {
-        let (mut cx, handle, app) = window(Arc::new(Listing {
-            calls: Mutex::default(),
-        }));
+        let (mut cx, handle, app) = window(Arc::new(Listing::default()));
         cx.update_window(handle, |_, window, cx| {
             app.update(cx, |a, cx| {
                 let path = Path::new("/tools/hack-next");
@@ -3378,9 +3482,7 @@ mod window_tests {
 
     #[test]
     fn a_refresh_lists_first_and_then_reads_each_native_project() {
-        let source = Arc::new(Listing {
-            calls: Mutex::new(Vec::new()),
-        });
+        let source = Arc::new(Listing::default());
         let (mut cx, _, app) = window(source.clone());
         source.calls.lock().unwrap().clear();
         cx.update(|cx| app.update(cx, |a, cx| a.refresh_now_async(cx)));

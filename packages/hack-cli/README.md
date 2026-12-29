@@ -2631,7 +2631,10 @@ A candidate starts its detached daemon through the adjacent `hack-v5`
 launcher. It checks the kernel's socket peer PID before using a version
 reply. If the process has no PID file, the API does not respond or the
 version differs, the candidate leaves the running daemon alone. Stop it
-with the installation that started it. Candidates cannot install or
+with the installation that started it. When the candidate reaches an
+incompatible daemon, `daemon status --json` leaves `next_step` null and
+explains the handoff in `start_refusal`. Stop the daemon before switching
+preview versions and start it again with the new launcher. Candidates cannot install or
 uninstall the login service. An isolated Hack home or a disabled service
 manager also prevents changes to the user's login service.
 
@@ -3067,6 +3070,13 @@ chooses its log stream and shell. It never turns a single-service action
 into a restart of the whole VM. The dashboard uses a fingerprint of the project
 record from its private status check. If another command replaces
 the record, press `g` to refresh before trying the action again.
+
+After a Direct VM restart or an interactive shell, the dashboard checks
+status before reopening logs. It follows the new instance even if the
+service keeps its name. The log pane retains earlier messages. If the
+stream closes, press `f` to reconnect without repeating the restart.
+Status and log reads can wait up to one second for the project lock.
+Hack never retries a command or a restart to recover a stream.
 
 Native and adopted projects stream one selected service at a time.
 An adopted log reader holds the same lock as status and service actions.

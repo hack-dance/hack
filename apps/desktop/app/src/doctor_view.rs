@@ -268,8 +268,7 @@ fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next 
         return Next::SetupCli;
     }
     if let Some(mut repair) = machine_repair(card, report) {
-        if repair.control.label == "hack daemon restart"
-            && app.model.daemon_recovery() != Some(DaemonRecovery::Restart)
+        if repair.restarts_daemon() && app.model.daemon_recovery() != Some(DaemonRecovery::Restart)
         {
             return Next::Recheck;
         }

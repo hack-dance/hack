@@ -15,7 +15,7 @@ use crate::{
     Candidate, CandidateError,
     project::{NormalizedComposeOptions, inputs},
 };
-use ownership::{Enrollment, Phase, changed};
+use ownership::{Access, Enrollment, Phase, changed};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -245,7 +245,12 @@ fn enroll(
     if fresh && !preflight(candidate, req, bytes, limits)? {
         return Err(changed());
     }
-    let enrollment = Enrollment::open(candidate, &req.scope, fresh)?;
+    let access = if fresh {
+        Access::Create
+    } else {
+        Access::Existing
+    };
+    let enrollment = Enrollment::open(candidate, &req.scope, access)?;
     if enrollment.owner.phase != Phase::Idle || enrollment.owner.plan.is_some() {
         return Err(changed());
     }
@@ -411,7 +416,11 @@ pub fn dispatch(
         "up" | "restart" | "down" | "ps" | "exec" | "logs" => (),
         _ => return Err(invalid()),
     }
-    let project = Enrollment::open(candidate, &req.scope, false)?;
+    let project = Enrollment::open(
+        candidate,
+        &req.scope,
+        Access::for_action(action, req.timeout_ms),
+    )?;
     if project.owner.phase != Phase::Idle
         && (project.owner.run.as_ref() != Some(&req.scope.run)
             || (req.boot.is_some() && req.boot != project.owner.boot))
@@ -583,6 +592,84 @@ mod dockerfile_tests {
     }
 
     #[test]
+    fn only_direct_observers_wait_for_the_project_lease() {
+        let f = Fixture::new();
+        let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
+        let open = |access| Enrollment::open(&f.candidate, &req.scope, access);
+        let first = open(Access::Create).unwrap();
+        let refused = |action, limit| open(Access::for_action(action, limit)).err().unwrap().code;
+
+        state::with_lease_wait_fallback(Duration::ZERO, || {
+            for action in ["ps", "logs"] {
+                assert_eq!(
+                    refused(action, 500),
+                    state::SERVICE_LEASE_WAIT_FALLBACK_CODE
+                );
+            }
+            for action in ["up", "restart", "down", "exec"] {
+                assert_eq!(refused(action, 500), "provider_busy");
+            }
+        });
+        for action in ["ps", "logs"] {
+            assert_eq!(refused(action, 5), "provider_busy");
+        }
+        assert!(
+            matches!(Access::for_action("logs", 300_000), Access::Observe(t) if t == Duration::from_secs(1))
+        );
+
+        // Holding the observer's lease excludes a competing writer until drop.
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                drop(first);
+            });
+            let reader = open(Access::for_action("logs", 1000)).unwrap();
+            assert_eq!(refused("restart", 1000), "provider_busy");
+            drop(reader);
+        });
+        drop(open(Access::Existing).unwrap());
+    }
+
+    #[test]
+    fn direct_observation_must_revalidate_the_checkout_and_owner() {
+        let f = Fixture::new();
+        let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
+        let open = |access| Enrollment::open(&f.candidate, &req.scope, access);
+        let first = open(Access::Create).unwrap();
+        let moved = f.root.join("old-project");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let path = &req.scope.project;
+            let destination = &moved;
+            let barrier = &start;
+            threads.spawn(move || {
+                barrier.wait();
+                std::thread::sleep(Duration::from_millis(30));
+                fs::rename(path, destination).unwrap();
+                fs::create_dir(path).unwrap();
+                fs::create_dir(path.join(".hack")).unwrap();
+                drop(first);
+            });
+            start.wait();
+            assert_eq!(
+                open(Access::for_action("logs", 1000)).err().unwrap().code,
+                "direct_project_changed"
+            );
+        });
+
+        fs::rename(&req.scope.project, f.root.join("new-project")).unwrap();
+        fs::rename(moved, &req.scope.project).unwrap();
+        let mut writer = open(Access::Existing).unwrap();
+        writer.owner.token = "c".repeat(32);
+        writer.save().unwrap();
+        drop(writer);
+        assert_eq!(
+            open(Access::for_action("ps", 1000)).err().unwrap().code,
+            "direct_project_changed"
+        );
+    }
+
+    #[test]
     fn skip_rules_reach_the_vmm_only_on_the_request_that_boots_it() {
         use crate::provider::{
             direct_vmm::image_ingest::ImageStoreCli, vm_backend::HackVmmBackend,
@@ -616,7 +703,7 @@ mod dockerfile_tests {
             ImageStoreCli::from_binary(stub.clone()),
         );
         let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
-        let project = Enrollment::open(&f.candidate, &req.scope, true).unwrap();
+        let project = Enrollment::open(&f.candidate, &req.scope, Access::Create).unwrap();
         for (action, skip) in [("up", "dist,/src/generated"), ("restart", ""), ("ps", "")] {
             let sent =
                 stack::invoke(&f.candidate, &runtime, &project, action, &[], &[], 1000).unwrap();
@@ -631,7 +718,7 @@ mod dockerfile_tests {
         let f = Fixture::new();
         let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
         let project = req.scope.project.as_path();
-        let mut enrollment = Enrollment::open(&f.candidate, &req.scope, true).unwrap();
+        let mut enrollment = Enrollment::open(&f.candidate, &req.scope, Access::Create).unwrap();
         let shares = [
             (Source::Bind(project.into()), false),
             (Source::Bind(project.join("api")), true),
@@ -797,7 +884,7 @@ mod dockerfile_tests {
         let sent = json!({"action":"up", "balloon":expected.to_str().unwrap()});
 
         let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
-        let project = Enrollment::open(&f.candidate, &req.scope, true).unwrap();
+        let project = Enrollment::open(&f.candidate, &req.scope, Access::Create).unwrap();
         assert_eq!(
             stack::invoke(&f.candidate, &runtime, &project, "up", &[], &[], 1000).unwrap(),
             sent

@@ -254,10 +254,7 @@ impl<'a> Dashboard<'a> {
     }
 
     fn start_follow(&mut self) -> io::Result<()> {
-        if !self.view.verified
-            || self.action.is_some()
-            || (self.view.snapshot.backend == Backend::Adopted && self.status.is_some())
-        {
+        if self.action.is_some() || !self.view.ready_to_follow(self.status.is_some()) {
             return Ok(());
         }
         let service = self.view.live_service();
@@ -401,12 +398,7 @@ impl<'a> Dashboard<'a> {
         self.refresh = Instant::now() + Duration::from_secs(2);
         let pending = self.view.pending.take();
         if let Some(next) = next {
-            if next.backend != self.view.snapshot.backend
-                || next.waiting_for_start() != self.view.snapshot.waiting_for_start()
-                || next.name != self.view.snapshot.name
-                || next.adoption != self.view.snapshot.adoption
-                || next.direct != self.view.snapshot.direct
-            {
+            if self.view.log_source_changed(&next) {
                 self.logs = None;
                 self.log_service = None;
                 self.view.following = false;

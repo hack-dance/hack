@@ -69,6 +69,33 @@ impl std::fmt::Display for RunError {
 
 type VerifyProgram = fn(&Path) -> Result<(), RunError>;
 
+/// The same CLI can be reached through two different launcher scripts.
+#[derive(Debug, Clone)]
+pub(crate) struct CliIdentity {
+    pub version: String,
+    pub backend: Option<String>,
+    binary_path: Option<PathBuf>,
+}
+
+impl CliIdentity {
+    fn legacy(version: String) -> Self {
+        Self {
+            version,
+            backend: None,
+            binary_path: None,
+        }
+    }
+
+    /// Missing identity is not evidence that two installs are the same.
+    pub(crate) fn same_install(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.backend.is_some()
+            && self.backend == other.backend
+            && self.binary_path.is_some()
+            && self.binary_path == other.binary_path
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CliRunner {
     program: PathBuf,
@@ -805,19 +832,17 @@ impl CliRunner {
     /// # Errors
     /// Any [`RunError`], including a malformed version or invalid envelope.
     pub fn version(&self, timeout: Duration) -> Result<String, RunError> {
-        self.version_selection(timeout).map(|(version, _)| version)
+        self.version_selection(timeout)
+            .map(|identity| identity.version)
     }
 
-    pub(crate) fn version_selection(
-        &self,
-        timeout: Duration,
-    ) -> Result<(String, Option<String>), RunError> {
+    pub(crate) fn version_selection(&self, timeout: Duration) -> Result<CliIdentity, RunError> {
         let started = Instant::now();
         let (stdout, stderr, code) = self.run_raw(&["version", "--json"], None, timeout)?;
         if code == Some(0)
             && let Some(version) = parse_version(&stdout)
         {
-            return Ok((version, None));
+            return Ok(CliIdentity::legacy(version));
         }
         let invalid = || RunError::BadJson {
             error: "expected a Hack version".into(),
@@ -827,14 +852,16 @@ impl CliRunner {
             Ok(data) => data["version"]
                 .as_str()
                 .filter(|v| semver::Version::parse(v).is_ok())
-                .map(|v| {
-                    (
-                        v.to_owned(),
-                        data["backend"]
-                            .as_str()
-                            .filter(|b| matches!(*b, "compose" | "native"))
-                            .map(str::to_owned),
-                    )
+                .map(|v| CliIdentity {
+                    version: v.to_owned(),
+                    backend: data["backend"]
+                        .as_str()
+                        .filter(|b| matches!(*b, "compose" | "native"))
+                        .map(str::to_owned),
+                    binary_path: data["binary_path"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute()),
                 })
                 .ok_or_else(invalid),
             Err(RunError::Cli(error))
@@ -849,7 +876,7 @@ impl CliRunner {
                     return Err(RunError::Exit { code, stderr });
                 }
                 parse_version(&stdout)
-                    .map(|v| (v, None))
+                    .map(CliIdentity::legacy)
                     .ok_or_else(|| RunError::BadJson {
                         error: "expected a Hack version".into(),
                         stdout_head: head(&stdout),
@@ -1571,6 +1598,23 @@ pub fn parse_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_a_version_does_not_prove_two_launchers_are_one_install() {
+        let selected = CliIdentity {
+            version: "5.0.0-next.41".into(),
+            binary_path: Some("/one/hack-cli".into()),
+            backend: Some("native".into()),
+        };
+        let mut other = selected.clone();
+        other.binary_path = Some("/two/hack-cli".into());
+        assert!(!selected.same_install(&other));
+        other.binary_path = selected.binary_path.clone();
+        other.backend = Some("compose".into());
+        assert!(!selected.same_install(&other));
+        let unknown = CliIdentity::legacy(selected.version);
+        assert!(!unknown.same_install(&unknown));
+    }
 
     /// A fake `hack` in a fresh temp dir: a shell script with a fixed body.
     struct FakeHack {

@@ -1,6 +1,7 @@
 //! Resolve service ownership before taking over a command. No transfer after a
 //! local operation starts, even when a peer vanishes or a check times out.
 mod candidate;
+pub(super) use candidate::active as candidate_run;
 pub(crate) mod installation;
 mod launch;
 #[cfg(any(test, target_os = "macos"))]

@@ -130,6 +130,17 @@ entries. Add `--runtime` to the Compose command to check live status against
 the current Docker engine. Switching between installed CLIs in Desktop
 does not import projects. Keep the original project home and its data.
 
+The global `runtime.engine` setting can make the CLI list Compose projects
+while Desktop still reads the preview daemon. To see which daemon each
+command uses, compare `"$preview" daemon status --json` with
+`HACK_RUNTIME_BACKEND=compose "$preview" daemon status --json`. Check
+`socket_path` in each result.
+
+In builds after `5.0.0-next.41`, **Check Compose** appears when a
+compatible preview daemon returns an empty list. It reads the Compose list
+once and shows a read-only snapshot. It does not switch engines or move
+projects. On `5.0.0-next.41`, use the commands above.
+
 Your choice is saved in the app's settings file
 (`~/Library/Application Support/dance.hack.desktop/settings.json` on macOS,
 `$XDG_CONFIG_HOME/hack-desktop/settings.json` elsewhere, by default under
@@ -155,6 +166,28 @@ permissions, run `ls -ld` with the directory path, for example
 `ls -ld /opt/homebrew/bin`. A script tool's `#!` line may
 pass bash, sh or dash only `-p`, `-u` and `-e` (as `brew` does with
 `#!/bin/bash -pu`); any other argument is refused and named.
+
+### Upgrade the preview daemon
+
+A running daemon can answer status checks and still be incompatible with
+the selected CLI. For example, `5.0.0-next.41` cannot restart a daemon
+started by `5.0.0-next.40`. Two launchers for the same CLI do not change
+which version started the daemon.
+
+Before a restart, Desktop checks which installation owns the daemon.
+If a launcher points to another installation or Desktop cannot verify
+the owner, the repair stops. This also applies to **Doctor** and **Fix all**.
+
+1. Wait for active commands to finish. Check `daemon status --json` with
+   the installation that started the daemon. Confirm the version and
+   `socket_path` belong to the preview you intend to upgrade. If a different
+   installation owns the socket, leave it running and use its CLI.
+2. Before switching versions, run `daemon stop` with that same installation.
+   If you already switched, use the preview manager to select the previous
+   installed version first. Check the version and socket again before stopping it.
+3. Select the new version and run `daemon start` with its launcher. Choose
+   **Check again** in Desktop. Confirm `api_compatible` is true and check
+   the project list for the selected engine.
 
 ## The Files panel
 
@@ -304,7 +337,7 @@ action, and stores no credentials or extra project state.
 - It never changes always-on projects. Use `hack autostart`.
 - Its setup checks only read. The only `hackd` actions it runs itself are
   `hack daemon start`, `hack daemon install`, and `hack daemon restart` for a
-  `hackd` older than the CLI, each when you press its button.
+  `hackd` older than a stable CLI, each when you press its button.
 - It never asks for an administrator password itself. A step that needs one,
   such as `hack global install` or `hack global trust`, runs in a terminal and
   you type the password at the system prompt there.

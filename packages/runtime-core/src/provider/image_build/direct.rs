@@ -321,7 +321,7 @@ impl Batch<'_> {
             && prior.reuse(input.policy, Some(&digest))
             && crate::provider::direct_project::images::projection_present(
                 self.candidate,
-                self.runtime,
+                self.runtime.image_store(),
                 &prior.config,
             )?
         {

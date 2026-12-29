@@ -463,7 +463,9 @@ fn make_archive_room(
     }
     let _graph_lease = lifecycle::graph_inventory_lease(candidate)?;
     let referenced = super::image_build::reclaim::referenced_images(candidate)?;
-    let runtime = std::cell::OnceCell::new();
+    let store = super::direct_vmm::DirectVmmRuntime::resolve(candidate)
+        .ok()
+        .map(|runtime| runtime.image_store().maintenance());
     let mut projected = BTreeMap::new();
     let mut eligible = Vec::new();
     let mut referenced_bytes = 0;
@@ -501,17 +503,14 @@ fn make_archive_room(
         let duplicate = *projected
             .entry(receipt.image_id.clone())
             .or_insert_with(|| {
-                runtime
-                    .get_or_init(|| super::direct_vmm::DirectVmmRuntime::resolve(candidate).ok())
-                    .as_ref()
-                    .is_some_and(|runtime| {
-                        super::direct_project::images::projection_present(
-                            candidate,
-                            runtime,
-                            &receipt.image_id,
-                        )
-                        .unwrap_or(false)
-                    })
+                store.as_ref().is_some_and(|binary| {
+                    super::direct_project::images::projection_present(
+                        candidate,
+                        binary,
+                        &receipt.image_id,
+                    )
+                    .unwrap_or(false)
+                })
             });
         eligible.push((!duplicate, modified, dir, receipt.archive_bytes));
     }

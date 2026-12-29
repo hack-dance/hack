@@ -66,13 +66,19 @@ impl Selection {
 
 pub(super) fn record(project: &Enrollment, plan: &StackImagePlan) -> Result<(), CandidateError> {
     let run = project.owner.run.as_deref().ok_or_else(changed)?;
-    state::write(
+    // A killed writer's temporary file must not block the next cold start.
+    state::write_with_pending(
         &project.root.join("images.json"),
+        &project
+            .root
+            .join(format!("images-{}.pending", state::scratch_id()?)),
         &Selection::new(&project.owner.token, run, plan),
+        &|| Ok(()),
     )
 }
 
 pub(super) fn collect(candidate: &Candidate, binary: &ImageStoreCli) -> Result<(), CandidateError> {
+    let binary = binary.maintenance();
     let lease = inventory(candidate, libc::LOCK_EX)?;
     let store = default_store_root(candidate);
     state::check_private_directory(&store)?;

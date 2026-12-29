@@ -86,7 +86,7 @@ impl ManualIntent<'_> {
         if interrupted_exit(signal).is_some() || recheck().is_none() {
             return Some(Err(IntentError::Changed));
         }
-        let root = registration::home()?;
+        let root = activity.registry_home()?.to_owned();
         let path = root.join("projects.json");
         let dir = registration::directory(&root, always)?;
         let mut edit = Edit::begin(&root, &dir)?;

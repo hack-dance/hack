@@ -291,7 +291,7 @@ fn declared(service: &Value) -> Option<HashSet<&str>> {
         .collect()
 }
 
-pub(super) struct Overrides {
+pub(in crate::compose) struct Overrides {
     pub labels: Option<String>,
     pub runtime: String,
 }
@@ -330,13 +330,30 @@ impl Overrides {
     }
 }
 
-pub(super) fn render(selection: &Selection, name: &str) -> Option<Overrides> {
+pub(in crate::compose) fn render(selection: &Selection, name: &str) -> Option<Overrides> {
+    render_for(
+        selection,
+        name,
+        selection.instance.branch.as_deref(),
+        hosts(selection)?,
+    )
+}
+
+pub(in crate::compose) fn main_runtime(selection: &Selection) -> Option<String> {
+    let hosts = project_hosts(&selection.project, &selection.compose.settings)?;
+    Some(render_for(selection, &selection.main_project()?, None, hosts)?.runtime)
+}
+
+fn render_for(
+    selection: &Selection,
+    name: &str,
+    slug: Option<&str>,
+    mut hosts: Hosts,
+) -> Option<Overrides> {
     if !plain(name) || selection.yaml.get("include").is_some() {
         return None;
     }
     let services = selection.yaml.get("services")?.as_mapping()?;
-    let mut hosts = hosts(selection)?;
-    let slug = selection.instance.branch.as_deref();
     let mut branch = None;
     let branch_value = if let Some(slug) = slug {
         let routes = Branch::new(slug, &hosts)?;

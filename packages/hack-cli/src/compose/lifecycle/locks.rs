@@ -27,15 +27,18 @@ pub(super) struct Locks {
 }
 
 impl Locks {
-    pub(super) fn select(selection: &Selection, project: &str) -> Option<Self> {
-        let parent = crate::project::registration::home()?;
-        if crate::inputs::absent(&parent) {
+    pub(super) fn select(
+        selection: &Selection,
+        project: &str,
+        parent: &std::path::Path,
+    ) -> Option<Self> {
+        if crate::inputs::absent(parent) {
             let owner = Directory::hold(parent.parent()?, false)?;
             let name = CString::new(parent.file_name()?.as_encoded_bytes()).ok()?;
             owner.ensure_child(&name).ok()?;
             owner.check()?;
         }
-        let base = Directory::hold(&parent, false)?;
+        let base = Directory::hold(parent, false)?;
         let path = parent.join("autostart-locks");
         let physical = selection.project.dir.canonicalize().ok()?;
         if physical != selection.project.dir {

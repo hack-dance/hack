@@ -1,5 +1,4 @@
-import { lstat, readdir } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute } from "node:path";
 import { YAML } from "bun";
 import {
   resolveComposeCommandTarget,
@@ -9,9 +8,7 @@ import {
   containerOwnership,
   listDockerProjectContainers,
 } from "../lib/compose-instance-stop.ts";
-import { internalOverrideStorePath } from "../lib/compose-internal-override-store.ts";
 import { isComposeProjectName } from "../lib/compose-project-name.ts";
-import { resolveGlobalHackDir } from "../lib/config-paths.ts";
 import { DATA_BACKUP_VOLUME_NAME } from "../lib/data-backup-format.ts";
 import {
   COMPOSE_PROJECT_LABEL,
@@ -30,6 +27,7 @@ import { withProcessDeadline } from "../lib/process-deadline.ts";
 import { buildProjectContext, readProjectConfig } from "../lib/project.ts";
 import type { ProjectInputSelection } from "../lib/project-input-selection.ts";
 import { exec } from "../lib/shell.ts";
+import { stoppedInputs } from "./compose-stopped-inputs.ts";
 
 export type ComposeEvidence = "present" | "absent" | "unknown";
 export type EngineProjectOptions = {
@@ -124,6 +122,8 @@ export async function observeComposeProject(
     return await withProcessDeadline(Date.now() + 5000, () =>
       observeDockerCopy({
         cwd: project.projectDir,
+        project,
+        cfg,
         branch,
         composeFile: project.composeFile,
         env,
@@ -182,6 +182,8 @@ export async function reachableCompose(
 const COMPOSE_VERSION = /^v?(?:[2-9]|[1-9]\d+)\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
 
 type Copy = {
+  readonly project: ReturnType<typeof buildProjectContext>;
+  readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
   readonly allowForeign: boolean;
   readonly cwd: string;
   readonly branch: string | null;
@@ -243,78 +245,34 @@ async function observeDockerCopy(copy: Copy): Promise<ComposeEvidence> {
     return "present";
   }
   const volumes = await observeVolumes(copy);
-  if (volumes !== "absent") {
+  if (typeof volumes === "string") {
     // Volumes carry a project label but no checkout directory.
     return owners.has("foreign") ? "unknown" : volumes;
   }
   const after = await readDockerDaemonIdentity(copy);
-  return after.kind === "verified" && after.id === before.id
-    ? "absent"
-    : "unknown";
+  if (
+    after.kind !== "verified" ||
+    after.id !== before.id ||
+    (volumes.inputs === "generated" && owners.has("foreign")) ||
+    (await stoppedInputs(copy, volumes.services)) !== volumes.inputs ||
+    (await Bun.file(copy.composeFile).text()) !== volumes.source
+  ) {
+    return "unknown";
+  }
+  return volumes.inputs === "generated" ? "present" : "absent";
 }
 
-const OVERRIDE = /^(?:docker-)?compose(?:\..+)?\.override\.ya?ml$/i;
+// Hold the model until the last daemon check. A late edit may introduce a
+// volume or replace an otherwise valid generated override.
+type VolumeSnapshot = {
+  readonly source: string;
+  readonly services: Record<string, unknown>;
+  readonly inputs: "empty" | "generated";
+};
 
-// The start path may generate files and resolve secrets. Never run it for a
-// selection read. Without a project label, a base-only model cannot exclude
-// an unlabelled volume named only in a second file.
-async function hasAdditionalInputs(copy: Copy): Promise<boolean> {
-  const { cwd, branch, env } = copy;
-  if (
-    env.COMPOSE_FILE ||
-    process.env.COMPOSE_FILE ||
-    env.COMPOSE_ENV_FILES ||
-    process.env.COMPOSE_ENV_FILES
-  ) {
-    return true;
-  }
-  const optional = async (path: string) => {
-    try {
-      return await lstat(path);
-    } catch (error) {
-      if (isRecord(error) && error.code === "ENOENT") {
-        return null;
-      }
-      throw error;
-    }
-  };
-  if (
-    await optional(
-      internalOverrideStorePath({
-        hackHome: resolveGlobalHackDir(),
-        projectDir: cwd,
-        branch,
-      })
-    )
-  ) {
-    return true;
-  }
-  for (const path of [
-    cwd,
-    join(cwd, ".internal"),
-    ...(branch ? [join(cwd, ".branch")] : []),
-  ]) {
-    const info = await optional(path);
-    if (!info) {
-      continue;
-    }
-    if (!info.isDirectory()) {
-      return true;
-    }
-    const relevant =
-      path === join(cwd, ".branch")
-        ? (name: string) =>
-            name === `compose.${branch}.override.yml` ||
-            name === `compose.${branch}.runtime.override.yml`
-        : (name: string) => OVERRIDE.test(name);
-    if ((await readdir(path)).some(relevant)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function observeVolumes(copy: Copy): Promise<ComposeEvidence> {
+async function observeVolumes(
+  copy: Copy
+): Promise<"present" | "unknown" | VolumeSnapshot> {
   const { composeProject, cwd, env } = copy;
   const list = async (filter: string, format: string) => {
     const result = await copy.executeDocker(
@@ -347,15 +305,19 @@ async function observeVolumes(copy: Copy): Promise<ComposeEvidence> {
   }
   // Pre-existing volumes may lack labels. Only accept a negative result for
   // static, local declarations, including explicit volume names.
-  const model: unknown = YAML.parse(await Bun.file(copy.composeFile).text());
+  const source = await Bun.file(copy.composeFile).text();
+  const model: unknown = YAML.parse(source);
   if (
     !(isRecord(model) && isRecord(model.services)) ||
     model.include !== undefined ||
     Object.values(model.services).some(
       (service) => !isRecord(service) || service.extends !== undefined
-    ) ||
-    (await hasAdditionalInputs(copy))
+    )
   ) {
+    return "unknown";
+  }
+  const inputs = await stoppedInputs(copy, model.services);
+  if (inputs === "unknown") {
     return "unknown";
   }
   const plan = planDeclaredVolumes({ ...model, name: composeProject });
@@ -375,5 +337,5 @@ async function observeVolumes(copy: Copy): Promise<ComposeEvidence> {
       return "unknown";
     }
   }
-  return "absent";
+  return { inputs, source, services: model.services };
 }

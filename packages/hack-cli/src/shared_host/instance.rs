@@ -64,6 +64,15 @@ fn merge(ids: &mut Vec<Id>, next: &Id) {
 
 impl Helpers {
     pub(crate) fn prepare(config: &Value, holder: &str, down: bool) -> Result<Self> {
+        Self::prepare_in(registration::home().as_deref(), config, holder, down)
+    }
+
+    pub(crate) fn prepare_in(
+        home: Option<&Path>,
+        config: &Value,
+        holder: &str,
+        down: bool,
+    ) -> Result<Self> {
         let list = config
             .pointer("/lifecycle/sharedHelpers")
             .and_then(Value::as_array);
@@ -80,7 +89,7 @@ impl Helpers {
                     .into(),
             );
         }
-        let home = registration::home().ok_or(STATE)?;
+        let home = home.ok_or(STATE)?.to_owned();
         let root = home.join("shared-helpers");
         if !configured
             && ["acquired.json", "operation"].iter().all(|suffix| {

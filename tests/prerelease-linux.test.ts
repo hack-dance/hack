@@ -1892,6 +1892,24 @@ function contractNames(script: string) {
     .slice(1);
 }
 
+test("the Linux archive guide installs its own release and keeps older recovery notes", async () => {
+  const guide = await Bun.file("docs/guides/candidate-install.md").text();
+  const result = spawnSyncBounded(
+    [process.execPath, "scripts/docs/installer-pin.ts", VERSION],
+    { stdin: Buffer.from(guide), timeout: 10_000 }
+  );
+  expect(result.exitCode).toBe(0);
+  const text = result.stdout.toString();
+  expect(text).toContain(`/releases/download/v${VERSION}/hack-next-install.sh`);
+  expect(text).toContain(`The example names \`v${VERSION}\``);
+  expect(text.match(/^V=\S+/gm)).toEqual([`V=${VERSION}`, `V=${VERSION}`]);
+  expect(text).toContain("`5.0.0-next.38` and earlier");
+  const builder = await Bun.file("scripts/build-compose-candidate.sh").text();
+  expect(builder).toContain(
+    'bun scripts/docs/installer-pin.ts "$version" < docs/guides/candidate-install.md > "$out/README.md"'
+  );
+});
+
 test("the Linux builder checksums exactly the Compose payload, in order, with the installed modes", async () => {
   const script = await Bun.file("scripts/build-compose-candidate.sh").text();
   // Packaging compares SHA256SUMS byte for byte, so order is part of the contract.

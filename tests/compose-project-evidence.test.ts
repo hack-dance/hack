@@ -1,8 +1,131 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import {
+  readComposeServicesForInternalOverride,
+  renderInternalOverride,
+} from "../src/commands/project.ts";
 import { resolveDaemonPaths } from "../src/daemon/paths.ts";
+import { internalOverrideStorePath } from "../src/lib/compose-internal-override-store.ts";
+import { renderComposeEnvReferenceOverride } from "../src/lib/compose-managed-env.ts";
+import { buildRuntimeHostMetadataOverride } from "../src/lib/runtime-host-metadata.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+
+type Stopped =
+  | "plain"
+  | "routed"
+  | "wrong-dns"
+  | "branch"
+  | "both"
+  | "stale-main"
+  | "wrong-project"
+  | "wrong-branch"
+  | "linked"
+  | "wide"
+  | "store"
+  | "literal"
+  | "bare"
+  | "external"
+  | "custom"
+  | "service"
+  | "unmatched"
+  | "no-runtime"
+  | "decoy"
+  | "overlay";
+
+async function retain(opts: { dir: string; yaml: string; variant: Stopped }) {
+  const { dir, yaml, variant } = opts;
+  const paired = variant === "both" || variant === "stale-main";
+  if (paired) {
+    await retain({
+      dir,
+      yaml,
+      variant: variant === "both" ? "plain" : "wrong-project",
+    });
+  }
+  const branch = variant === "branch" || paired ? "topic" : null;
+  const common = join(dir, ".internal");
+  const where = branch ? join(dir, ".branch") : common;
+  await mkdir(common, { recursive: true, mode: 0o700 });
+  await mkdir(where, { recursive: true, mode: 0o700 });
+  const path = join(
+    where,
+    branch
+      ? "compose.topic.runtime.override.yml"
+      : "compose.runtime.override.yml"
+  );
+  const runtime = buildRuntimeHostMetadataOverride({
+    composeYamls: [yaml],
+    devHost: "fixture.test",
+    aliasHost: null,
+    branch: variant === "wrong-branch" ? "other" : branch,
+    composeProject:
+      variant === "wrong-project"
+        ? "other"
+        : branch
+          ? "actual--topic"
+          : "actual",
+  });
+  if (!runtime) {
+    throw new Error("missing fixture runtime metadata");
+  }
+  const overlay = renderComposeEnvReferenceOverride({
+    targetServices: ["web"],
+    globalEnv: {},
+    serviceEnv: { web: { SAMPLE: "" } },
+  });
+  if (!overlay) {
+    throw new Error("missing fixture environment metadata");
+  }
+  const files = { mode: 0o600 };
+  if (variant !== "no-runtime") {
+    const target = variant === "linked" ? join(common, "other") : path;
+    await writeFile(
+      target,
+      variant === "unmatched" ? `${runtime}volumes: {extra: {}}\n` : runtime,
+      files
+    );
+    if (variant === "linked") {
+      await symlink(target, path);
+    }
+    if (variant === "wide") {
+      await chmod(path, 0o644);
+    }
+  }
+  const envFile = join(common, "compose.env.override.yml");
+  let text = overlay.text;
+  if (variant === "store") {
+    text += "volumes: {extra: {}}\n";
+  }
+  if (variant === "literal") {
+    text = "services:\n  web:\n    environment:\n      SAMPLE: test\n";
+  }
+  if (variant === "bare") {
+    text = 'services:\n  web:\n    environment:\n      SAMPLE: "${SAMPLE}"\n';
+  }
+  if (variant === "service") {
+    text = text.replace("web:", "other:");
+  }
+  await writeFile(envFile, text, files);
+  if (variant === "routed" || variant === "wrong-dns") {
+    await writeRoutingFixture(dir, variant === "wrong-dns");
+  }
+  if (variant === "decoy") {
+    await writeFile(
+      join(dir, "docker-compose.override.yaml"),
+      "services: {}\n",
+      files
+    );
+  }
+}
 
 const selection = resolve(
   import.meta.dir,
@@ -13,7 +136,34 @@ const generation = resolve(
   "../src/lib/native-compose-generation.ts"
 );
 
+async function writeRoutingFixture(dir: string, wrongDns: boolean) {
+  const hackHome = resolve(dir, "../../routing-home");
+  const caPath = join(hackHome, "caddy/pki/caddy-local-authority.crt");
+  await mkdir(dirname(caPath), { mode: 0o700, recursive: true });
+  await writeFile(caPath, "synthetic public export", { mode: 0o644 });
+  await chmod(caPath, 0o644);
+  const path = internalOverrideStorePath({
+    hackHome,
+    projectDir: dir,
+    branch: null,
+  });
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const data = renderInternalOverride({
+    services: await readComposeServicesForInternalOverride(
+      join(dir, "docker-compose.yml")
+    ),
+    extraHosts: {},
+    dnsServer: wrongDns ? "192.0.2.9" : "192.0.2.2",
+    caPath,
+    trustBundlePath: null,
+  });
+  expect(data).toContain("192.0.2.");
+  expect(data).toContain("caddy-local-authority.crt");
+  await writeFile(path, data, { mode: 0o600 });
+}
+
 type Fixture = {
+  readonly stopped?: Stopped;
   readonly scenario: string;
   readonly branch?: string;
   readonly project?: string;
@@ -28,20 +178,36 @@ async function run(opts: Fixture) {
   try {
     const cwd = join(root, "checkout");
     const dir = join(cwd, ".hack");
+    const routed = opts.stopped === "routed" || opts.stopped === "wrong-dns";
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await Bun.write(
       join(dir, "hack.config.json"),
       JSON.stringify({
         name: "fixture",
+        ...(opts.stopped
+          ? {
+              dev_host: "fixture.test",
+              internal: routed ? undefined : { dns: false, tls: false },
+            }
+          : {}),
         runtime: { engine: opts.project },
         ...(opts.authored ? { schema_version: 1, services: {} } : {}),
       })
     );
     if (!opts.authored) {
-      await Bun.write(
-        join(dir, "docker-compose.yml"),
-        "name: actual\nservices: {}\nvolumes:\n  db: {}\n"
-      );
+      const database =
+        opts.stopped === "external"
+          ? "{external: true}"
+          : opts.stopped === "custom"
+            ? "{driver: plugin}"
+            : "{}";
+      const yaml = opts.stopped
+        ? `name: actual\nservices: {web: {image: scratch, networks: [hack-dev]}}\nvolumes:\n  db: ${database}\n`
+        : "name: actual\nservices: {}\nvolumes:\n  db: {}\n";
+      await Bun.write(join(dir, "docker-compose.yml"), yaml);
+      if (opts.stopped) {
+        await retain({ dir, yaml, variant: opts.stopped });
+      }
     }
     const globalPath = join(root, "global.json");
     await Bun.write(
@@ -52,6 +218,10 @@ async function run(opts: Fixture) {
       root,
       env: {
         PATH: root,
+        HACK_HOME: routed ? join(root, "routing-home") : undefined,
+        HACK_COREDNS_IP: routed ? "192.0.2.2" : undefined,
+        HACK_CADDY_IP: routed ? "192.0.2.3" : undefined,
+        COMPOSE_FILE: opts.stopped === "overlay" ? "extra.yml" : undefined,
         HACK_GLOBAL_CONFIG_PATH: globalPath,
         HACK_RUNTIME_BACKEND: opts.environment,
         HACK_CANDIDATE_ENTRYPOINT: opts.environment ? "hack-next" : undefined,
@@ -85,6 +255,8 @@ case "$1" in
     case "${opts.scenario}" in
       offline) exit 1 ;;
       changed) if [ -f "$HOME/seen" ]; then echo other; exit; fi ;;
+      late-override) if [ -f "$HOME/seen" ]; then echo 'volumes: {hidden: {}}' >> .internal/compose.env.override.yml; fi ;;
+      late-model) if [ -f "$HOME/seen" ]; then echo '  hidden: {}' >> docker-compose.yml; fi ;;
     esac
     echo daemon
     : > "$HOME/seen"
@@ -250,4 +422,69 @@ test("current default and explicit settings never probe", async () => {
       calls: "",
     });
   }
+}, 15_000);
+
+test.each([
+  "plain",
+  "routed",
+  "branch",
+] as const)("a clean down keeps the %s Compose copy after its last volume is gone", async (stopped) => {
+  const result = await run({
+    scenario: "new",
+    stopped,
+    branch: stopped === "branch" ? "topic" : undefined,
+  });
+  expect(result.calls).toContain("volume ls --filter name=");
+  expect(result.engine).toBe("compose");
+}, 15_000);
+
+test.each([
+  "plain",
+  "both",
+  "wrong-project",
+  "stale-main",
+] as const)("a branch verifies the main copy separately (%s)", async (stopped) => {
+  const result = await run({ scenario: "new", stopped, branch: "topic" });
+  if (stopped === "plain" || stopped === "both") {
+    expect(result.engine).toBe("compose");
+    expect(result.calls).toContain("name=actual--topic_db");
+  } else {
+    expect(result.error).toBe("E_COMPOSE_FAILED");
+  }
+}, 15_000);
+
+test.each([
+  "wrong-project",
+  "wrong-dns",
+  "wrong-branch",
+  "linked",
+  "wide",
+  "store",
+  "literal",
+  "bare",
+  "external",
+  "custom",
+  "service",
+  "unmatched",
+  "no-runtime",
+  "decoy",
+  "overlay",
+] as const)("retained inputs cannot authorize an ambiguous copy (%s)", async (stopped) => {
+  const result = await run({ scenario: "new", stopped });
+  expect(result.error).toBe("E_COMPOSE_FAILED");
+}, 15_000);
+
+test.each([
+  "offline",
+  "changed",
+  "late-model",
+  "late-override",
+  "foreign",
+  "ambiguous",
+  "failure",
+  "wrong",
+  "unlabelled",
+])("retained metadata still requires an unambiguous inventory (%s)", async (scenario) => {
+  const result = await run({ scenario, stopped: "plain" });
+  expect(result.error).toBe("E_COMPOSE_FAILED");
 }, 15_000);

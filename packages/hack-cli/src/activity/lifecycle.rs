@@ -139,17 +139,41 @@ pub struct Lifecycle {
 
 impl Lifecycle {
     pub fn select(cmd: &Invocation, project: &project::Project) -> Option<Self> {
-        Self::begin(cmd, false, project.origin(cmd), project.registered_id())
+        Self::begin(
+            cmd,
+            false,
+            project.origin(cmd),
+            project.registered_id(),
+            settings::activated_cli_home().ok()?,
+        )
     }
 
     /// A login restart can report a conclusive refusal. It has no up
     /// authorization and must not change a saved opt-in.
     pub fn restart_refusal(cmd: &Invocation, project: &project::Project) -> Option<Self> {
-        Self::begin(cmd, true, project.origin(cmd), project.registered_id())
+        Self::begin(
+            cmd,
+            true,
+            project.origin(cmd),
+            project.registered_id(),
+            settings::activated_cli_home().ok()?,
+        )
     }
 
     pub fn compose(cmd: &Invocation) -> Option<Self> {
-        Self::begin(cmd, true, Path::new(cmd.value("path").unwrap_or(".")), None)
+        // Compose keeps the caller's homes even if a preview launcher is
+        // pending. Only Native activates the private receipt directory.
+        Self::begin(
+            cmd,
+            true,
+            Path::new(cmd.value("path").unwrap_or(".")),
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn registry_home(&self) -> Option<&Path> {
+        self.path.parent()
     }
 
     fn begin(
@@ -157,12 +181,12 @@ impl Lifecycle {
         allow_login: bool,
         start: &Path,
         selected: Option<&str>,
+        managed: Option<PathBuf>,
     ) -> Option<Self> {
         let login = settings::var("HACK_AUTOSTART_LOGIN")? == "1";
         if login && !allow_login {
             return None;
         }
-        let managed = settings::activated_cli_home().ok()?;
         let path = if let Some(dir) = &managed {
             dir.join("projects.json")
         } else {

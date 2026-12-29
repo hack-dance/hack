@@ -100,11 +100,11 @@ pub(crate) fn home() -> Option<std::path::PathBuf> {
 }
 
 pub(crate) fn touch(project: &Project, settings: &Value) -> Option<()> {
-    touch_registration(project, settings, false)
+    touch_at(&home()?, project, settings, false)
 }
 
 pub(crate) fn touch_branch(project: &Project, settings: &Value) -> Option<()> {
-    touch_registration(project, settings, true)
+    touch_at(&home()?, project, settings, true)
 }
 
 fn project_name(repo_root: &Path, settings: &Value) -> Option<String> {
@@ -115,10 +115,13 @@ fn project_name(repo_root: &Path, settings: &Value) -> Option<String> {
     Some(name)
 }
 
-fn touch_registration(project: &Project, settings: &Value, branch: bool) -> Option<()> {
-    let root = home()?;
-    let directory = directory(&root, true)?;
-    let mut edit = Edit::begin(&root, &directory)?;
+pub(crate) fn touch_compose(project: &Project, settings: &Value) -> Option<()> {
+    touch_at(settings::config_path()?.parent()?, project, settings, false)
+}
+
+fn touch_at(root: &Path, project: &Project, settings: &Value, branch: bool) -> Option<()> {
+    let directory = directory(root, true)?;
+    let mut edit = Edit::begin(root, &directory)?;
     if project.dir.canonicalize().ok()? != project.dir
         || project.root.canonicalize().ok()? != project.root
     {

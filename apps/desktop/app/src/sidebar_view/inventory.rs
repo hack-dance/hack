@@ -31,12 +31,16 @@ impl ComposeView {
 }
 
 impl HackApp {
-    pub(crate) fn empty_preview(&self) -> bool {
+    pub(crate) fn can_check_compose(&self) -> bool {
         self.model.project_list_readable()
-            && self
-                .model
-                .snapshot()
-                .is_some_and(|s| s.daemon_matches() && s.projects.projects.is_empty())
+            && self.model.snapshot().is_some_and(|s| {
+                s.daemon_matches()
+                    && (s.projects.registry_only
+                        || s.projects
+                            .projects
+                            .iter()
+                            .all(|row| row.is_native() || row.folder_missing()))
+            })
             && self
                 .source
                 .cli_choice()
@@ -45,7 +49,7 @@ impl HackApp {
     }
 
     fn check_compose(&mut self, cx: &mut Context<Self>) {
-        if !self.empty_preview() || matches!(self.compose_view, ComposeView::Reading(_)) {
+        if !self.can_check_compose() || matches!(self.compose_view, ComposeView::Reading(_)) {
             return;
         }
         let Some(source) = self.source.pinned() else {
@@ -62,7 +66,7 @@ impl HackApp {
                 .spawn(async move { source.compose_inventory() })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.empty_preview() {
+                if app.can_check_compose() {
                     app.compose_view.finish(&request, result);
                     cx.notify();
                 }
@@ -79,15 +83,30 @@ impl HackApp {
                 .text_color(ui.p.text_secondary)
                 .child(label)
         };
+        let saved = self
+            .model
+            .snapshot()
+            .is_some_and(|s| s.projects.registry_only);
+        let empty = self
+            .model
+            .snapshot()
+            .is_some_and(|s| s.projects.projects.is_empty());
         let mut panel = div()
             .flex_none()
             .flex()
             .flex_col()
             .gap(space::S4)
             .px(space::S4)
-            .child(caption("Projects", ui))
+            .child(caption(if empty { "Projects" } else { "Compose" }, ui))
             .child(hint(
-                "No projects in this preview. Check your Compose list here.".into(),
+                if empty {
+                    "No projects in this preview. Check your Compose list here."
+                } else if saved {
+                    "Live status unavailable. Check Compose separately."
+                } else {
+                    "Your Native list excludes the shared Compose stack."
+                }
+                .into(),
             ));
         let (label, glyph) = match self.compose_view {
             ComposeView::Idle => ("Check Compose", Glyph::Search),

@@ -131,11 +131,29 @@ The app reads the hackd that the selected CLI reports
 (`hack daemon status --json` → `socket_path`), not a socket under `HACK_HOME`.
 `hack-next` keeps its own hackd and registry. If the list is empty, compare
 the selected CLI's `projects` output with the installation that started
-your projects. When a compatible preview daemon returns an empty list,
-**Check Compose** runs the selected CLI once with the Compose backend and
-`projects --observe --runtime --all --summary --json`. Only this button
+your projects. On first load, if a matching daemon responds with
+`inventory_unavailable`, Desktop asks the same CLI for saved names with
+`projects --observe --json`.
+It checks the daemon's identity before and after the read. For a preview
+without an explicit backend, the read stays in the Native home even if a
+global preference would select Compose. These names have unknown
+runtime status and no logs or controls. A timeout or version mismatch still
+shows the daemon error.
+
+If Desktop already has a live list for that installation, a declined refresh
+marks the list stale. Your selected branch, log filter and open editor stay
+in place. Switching installations clears the previous list.
+
+A preview with only Native projects, saved names or an empty list offers
+**Check Compose**. It runs the selected CLI once with the Compose backend
+and `projects --observe --runtime --all --summary --json`. Only this button
 requests the separate snapshot. It never supplies actionable daemon rows.
-Changing the CLI or leaving the empty preview clears the snapshot.
+Changing the CLI or loading live Compose rows clears the snapshot.
+
+A linked Git worktree can be the registered project folder. If it selects a
+branch automatically, choose that branch in the sidebar for logs and controls.
+Desktop keeps the main instance separate. Disabling automatic branch selection
+in the project makes its normal main target available again.
 
 The global `runtime.engine` preference can select Compose for project
 discovery while `hack-next daemon status --json` still reports the preview

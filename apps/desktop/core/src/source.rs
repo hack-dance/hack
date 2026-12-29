@@ -1,6 +1,7 @@
 //! Where the app's data comes from: the live CLI and daemon, or fixtures.
 
 pub mod compose_inventory;
+mod registry;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,7 +40,7 @@ impl Snapshot {
     /// daemon reads retry slowly, without spawning a registry writer.
     #[must_use]
     pub fn poll_interval(snapshot: Option<&Self>) -> Duration {
-        if snapshot.is_some_and(Self::daemon_matches) {
+        if snapshot.is_some_and(|s| s.daemon_matches() && !s.projects.registry_only) {
             Duration::from_secs(2)
         } else {
             Duration::from_secs(10)
@@ -2313,7 +2314,12 @@ impl LiveSource {
         let from_daemon = client
             .as_ref()
             .filter(|_| daemon_compatible == Some(true))
-            .and_then(|d| d.projects().ok());
+            .and_then(|client| match client.projects() {
+                Ok(list) => Some(list),
+                Err(error) => {
+                    registry::recover(&error, &runner, client, daemon.as_ref()?, &cli_version)
+                }
+            });
         timed("hackd projects", t);
         // A mismatch with a hackd that another install's CLI also uses:
         // name it, and never offer to restart it.
@@ -4194,6 +4200,12 @@ mod tests {
 
     /// A fake hackd answering one request per body, in order.
     fn fake_daemon_bodies(bodies: Vec<String>) -> (DaemonClient, std::thread::JoinHandle<()>) {
+        fake_daemon_responses(bodies.into_iter().map(|body| ("200 OK", body)).collect())
+    }
+
+    fn fake_daemon_responses(
+        bodies: Vec<(&'static str, String)>,
+    ) -> (DaemonClient, std::thread::JoinHandle<()>) {
         use std::io::Write;
         use std::os::unix::{fs::DirBuilderExt, net::UnixListener};
         let dir = PathBuf::from(format!(
@@ -4210,7 +4222,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + crate::test_support::DAEMON_BUDGET;
-            for body in bodies {
+            for (status, body) in bodies {
                 let (mut stream, _) = loop {
                     match listener.accept() {
                         Ok(pair) => break pair,
@@ -4229,7 +4241,7 @@ mod tests {
                     .unwrap();
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
                 )
@@ -4606,6 +4618,137 @@ esac
             .find(|p| p.name == "svc")
             .unwrap();
         assert!(svc.native.is_none());
+    }
+
+    #[test]
+    fn a_declined_inventory_can_show_names_but_never_targets_or_engine_health() {
+        for case in [
+            "matching",
+            "moved",
+            "pid",
+            "unrelated",
+            "runtime",
+            "explicit",
+        ] {
+            let backend = if case == "explicit" {
+                "compose"
+            } else {
+                "native"
+            };
+            let message = if case == "unrelated" {
+                r#"{"error":"retry_later"}"#
+            } else {
+                r#"{"error":"inventory_unavailable"}"#
+            };
+            let (daemon, server) = fake_daemon_responses(vec![
+                (
+                    "200 OK",
+                    r#"{"status":"ok","version":"5.0.0-next.1","pid":42}"#.to_owned(),
+                ),
+                ("503 Service Unavailable", message.to_owned()),
+            ]);
+            let report = serde_json::json!({
+                "socket_path": daemon.socket(), "running": true, "pid": 42,
+                "api_compatible":true,"version":"5.0.0-next.1","cli_version":"5.0.0-next.1"
+            });
+            let mut changed = report.clone();
+            if case == "moved" {
+                changed["socket_path"] = "/elsewhere/hackd.sock".into();
+            } else if case == "pid" {
+                changed["pid"] = 43.into();
+            }
+            let response = serde_json::json!({
+                "ok":true, "data":{
+                    "schema":"hack.projects.observe.v1", "observe":true, "runtime_requested":case=="runtime",
+                    "include_unregistered":false,"include_global":false,"filter":null,"runtime_ok":false,
+                    "projects":[
+                        {"name":"registered","backend":"native","status":"unknown","repo_root":"/work/test",
+                         "compose_project":"other","runtime":{"project":"other"},"defined_services":["web"]},
+                        {"name":"gone","backend":"unknown","status":"missing"}
+                    ]
+                }
+            });
+            let hack = fake_hack(
+                "registry",
+                &format!(
+                    r#"
+set -eu
+case "$*" in
+    'version --json') echo '{{"ok":true,"data":{{"schema":"hack.version.v1","version":"5.0.0-next.1"}}}}' ;;
+    'daemon status --json')
+        test "$HACK_RUNTIME_BACKEND" = "{backend}"
+        if test -f "$HOME/observed"; then echo '{changed}'; else echo '{report}'; fi ;;
+    'projects --observe --json')
+        test "$HACK_RUNTIME_BACKEND" = "{backend}"
+        test "$HACK_DAEMON_AUTOSTART_DISABLE" = 1
+        test "$HACK_NO_INTERACTIVE" = 1
+        test "$PWD" = /
+        echo once >> "$HOME/observed"
+        echo '{response}' ;;
+    *) echo unexpected >> "$HOME/other"; exit 2 ;;
+esac
+"#
+                ),
+            );
+            let dir = hack.parent().unwrap();
+            let runner = fixture_runner(&hack);
+            let runner = if case == "explicit" {
+                runner.with_env("HACK_RUNTIME_BACKEND", backend)
+            } else {
+                runner
+            };
+            let source = LiveSource::new(runner, Some(daemon));
+            let result = source.snapshot();
+            server.join().unwrap();
+            if matches!(case, "matching" | "explicit") {
+                let snap = result.unwrap();
+                assert!(snap.projects.registry_only);
+                assert!(snap.projects.runtime_ok.is_none());
+                assert_eq!(
+                    Snapshot::poll_interval(Some(&snap)),
+                    Duration::from_secs(10)
+                );
+                let [row] = snap.projects.projects.as_slice() else {
+                    panic!("one saved name")
+                };
+                assert_eq!(row.name, "registered");
+                assert_eq!(row.status, "unknown");
+                assert!(
+                    row.repo_root.is_none()
+                        && row.compose_project.is_none()
+                        && row.runtime.is_none()
+                );
+                assert!(row.defined_services.is_empty() && !row.native_pending);
+                let mut model = crate::viewmodel::AppModel::new();
+                let token = model.begin_refresh();
+                assert!(model.finish_refresh(token, Ok(snap)));
+                assert!(!model.engine_observed());
+                assert!(model.selected_runtime_target().is_none());
+                let detail = model.detail().unwrap();
+                assert!(!detail.runtime_addressable && detail.actions.is_empty());
+                assert!(
+                    detail
+                        .note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Saved project"))
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(SourceError::DaemonUnavailable { .. })),
+                    "{case} {result:?}"
+                );
+            }
+            assert!(!dir.join("other").exists(), "{case}");
+            if case == "unrelated" {
+                assert!(!dir.join("observed").exists());
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("observed")).unwrap(),
+                    "once\n"
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

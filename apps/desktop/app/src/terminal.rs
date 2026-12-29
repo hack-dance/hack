@@ -953,7 +953,9 @@ impl HackApp {
 
     fn core_for(&self, d: &DetailView, tab: &NewTab) -> Result<TerminalCore, String> {
         if !d.runtime_addressable && matches!(tab, NewTab::Logs | NewTab::Container(_)) {
-            return Err("The displayed runtime has no current checkout or Compose target.".into());
+            return Err(d.note.clone().unwrap_or_else(|| {
+                "The displayed runtime has no current checkout or Compose target.".into()
+            }));
         }
         // `cli_root` validates the checkout a CLI tab runs in; see there.
         let hack = self.source.hack_program();

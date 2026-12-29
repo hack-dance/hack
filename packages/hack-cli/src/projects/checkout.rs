@@ -51,6 +51,14 @@ fn worktrees(row: &Value, remaining: &mut usize) -> Option<Vec<Worktree>> {
 }
 
 #[derive(Default, PartialEq)]
+pub(super) enum BranchSelection {
+    #[default]
+    Main,
+    Automatic(String),
+    Unresolved,
+}
+
+#[derive(Default, PartialEq)]
 pub struct Checkout {
     pub(super) worktrees: Vec<Worktree>,
     pub(super) defs: IndexMap<String, super::live::state::Definition>,
@@ -68,6 +76,7 @@ pub struct Checkout {
     pub url: Option<String>,
     pub dev_host: Option<String>,
     pub compose: Option<String>,
+    pub(super) selection: BranchSelection,
 }
 
 pub fn engine(value: &Value) -> Option<Option<&'static str>> {
@@ -344,6 +353,7 @@ pub fn inspect(
         dev_host: None,
         url: None,
         compose: Some("hack".into()),
+        selection: BranchSelection::Main,
     };
     if !checkout.present {
         return Some(checkout);
@@ -399,7 +409,7 @@ pub fn inspect(
         }
     } else {
         let usage = legacy(&project, &config, &mut checkout, remaining)?;
-        let configured = checkout.branches["branches"]
+        let mut configured = checkout.branches["branches"]
             .as_array()?
             .iter()
             .map(|row| {
@@ -409,8 +419,23 @@ pub fn inspect(
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
+        let standalone = legacy_links
+            && !has_links
+            && root
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file());
+        if standalone {
+            let branch = links::standalone(root, &config, signal?)?;
+            if let BranchSelection::Automatic(slug) = &branch
+                && !configured.iter().any(|(key, _)| key == slug)
+            {
+                configured.push((slug.clone(), slug.clone()));
+            }
+            checkout.selection = branch;
+        }
         checkout.copies = copies(&checkout, usage, configured)?;
-        if legacy_links && (has_links || unlinked(root).is_none()) {
+        if legacy_links && !standalone && (has_links || unlinked(root).is_none()) {
             links::append(root, &mut checkout, remaining, signal?)?;
         }
     }

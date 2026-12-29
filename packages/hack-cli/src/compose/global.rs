@@ -83,6 +83,14 @@ impl Stack {
     }
 }
 
+fn status_hint(native: bool) -> &'static str {
+    if native {
+        "Native selected. To inspect the shared stack, repeat this check with HACK_RUNTIME_BACKEND=compose"
+    } else {
+        "run: hack global install"
+    }
+}
+
 pub(crate) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
     use crate::config::Engine;
     let pending = settings::pending_candidate();
@@ -179,12 +187,12 @@ pub(crate) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
         }
         let home = settings::absolute(&settings::home()?)?;
         let signals = QuitSignals::listen().ok()?;
-        let hint = if native {
-            "Native selected. To inspect the shared stack, repeat this check with HACK_RUNTIME_BACKEND=compose"
-        } else {
-            "run: hack global install"
-        };
-        return Some(observe::run(cmd, home, hint, &signals.status));
+        return Some(observe::run(
+            cmd,
+            home,
+            status_hint(native),
+            &signals.status,
+        ));
     }
     if cmd.path == "global authorize" {
         if cfg!(target_os = "macos") || !cmd.only(&["no-interactive"]) {
@@ -243,7 +251,7 @@ pub(crate) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
             );
         }
         if cmd.path == "global status" && cmd.only(&["json", "no-interactive"]) {
-            return observe::status::run(cmd, home, signal);
+            return observe::status::run(cmd, home, status_hint(native), signal);
         }
         let mutating = matches!(cmd.path.as_str(), "global down" | "global logs-reset")
             && cmd.only(&["no-interactive"]);

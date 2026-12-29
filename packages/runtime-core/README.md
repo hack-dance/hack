@@ -1955,8 +1955,14 @@ isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's
-background mode, after the engine answers and before the pool is recorded as running. It
-does two things. It sets the guest kernel's free page reporting to 16 KiB blocks (order
+background mode, after the engine answers and before the pool is recorded as running.
+Once per boot it asks Linux to release unused clean pages of the read-only `dockerd`,
+`containerd` and `docker` files with `fadvise -a dontneed`. Earlier,
+[`guest-runc-cache.sh`](src/provider/guest-runc-cache.sh) makes the same request for
+the original `runc` and `docker-init` files before binding their verified tmpfs copies.
+Missing or refused advice is harmless. Neither step drops the pool's entire page cache.
+
+The background job sets the guest kernel's free page reporting to 16 KiB blocks (order
 2) instead of the default 2 MiB, so freed memory in smaller pieces is handed back to the
 host. And it compacts guest memory (without dropping caches) after the guest has been
 quiet for three 10-second windows in a row (30 s, each under 15% of one CPU busy), giving

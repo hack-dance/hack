@@ -49,7 +49,7 @@ fi
 # Linux to evict only unused clean pages of these read-only engine files, once
 # per boot. Mapped daemon pages stay resident. No pool-wide cache drop.
 for name in dockerd containerd docker; do
-  /usr/bin/fadvise -a dontneed "/opt/hack-engine/$name" 2>/dev/null || :
+  /usr/bin/fadvise -a dontneed "/opt/hack-engine/$name" >/dev/null 2>&1 || :
 done
 
 order=unavailable

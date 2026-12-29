@@ -5237,7 +5237,7 @@ mod tests {
         r#"mount -o remount,ro "$cache""#,
         "for name in runc docker-init; do",
         "path=/opt/hack-engine/$name",
-        r#"/usr/bin/fadvise -a dontneed "$path" 2>/dev/null || :"#,
+        r#"/usr/bin/fadvise -a dontneed "$path" >/dev/null 2>&1 || :"#,
         r#"mount --bind "$cache/$name" "$path""#,
         r#"mount -o remount,bind,ro "$path""#,
         r#"test "$(findmnt -n -o FSTYPE --mountpoint "$path")" = tmpfs"#,
@@ -5296,7 +5296,7 @@ mod tests {
         let replayed: Vec<&str> = cache_copy_loop().lines().map(str::trim).collect();
         assert_eq!(replayed, CACHE_SCRIPT_LINES[28..35]);
         let read_only = position(r#"mount -o remount,ro "$cache""#);
-        let advise = position(r#"/usr/bin/fadvise -a dontneed "$path" 2>/dev/null || :"#);
+        let advise = position(r#"/usr/bin/fadvise -a dontneed "$path" >/dev/null 2>&1 || :"#);
         let bound = position(r#"mount --bind "$cache/$name" "$path""#);
         let hashed = position(r#"test "$(sha256sum "$path" | cut -d ' ' -f 1)" = "$expected""#);
         let confirmed = position("printf 'engine-exec-cache-v1");

@@ -273,9 +273,10 @@ test("engine page advice is boot-bound, once only and best effort", async () => 
     const calls = join(root, "calls");
     await writeFile(
       paths.fadvise,
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\nexit 1\n`,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\necho refused\nexit 1\n`,
       { mode: 0o755 }
     );
+    await run({ paths, quietTicks: 10, identity: ["other-token", "boot-id"] });
     await run({ paths, quietTicks: 10, identity: ["owner-token", "stale"] });
     const first = await run({ paths, quietTicks: 10 });
     expect(first.exitCode).toBe(0);

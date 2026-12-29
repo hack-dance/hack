@@ -498,6 +498,10 @@ pub(crate) fn add_install_checks(
             c.id == "daemon" && matches!(&c.remedy, Remedy::Doc(doc) if doc == PREVIEW_DAEMON_DOC)
         })
         .cloned();
+    let daemon_unknown = report
+        .cards
+        .iter()
+        .any(|c| c.id == "daemon" && c.status == Status::Unknown);
     let cards = [
         (
             "install-path",
@@ -554,7 +558,9 @@ pub(crate) fn add_install_checks(
         } else {
             (Status::Unknown, format!("Duplicate {id} evidence"))
         };
-        let remedy = if state.0 == Status::NeedsAttention {
+        let remedy = if state.0 == Status::NeedsAttention
+            && !(id == "install-daemon-version" && daemon_unknown)
+        {
             Remedy::Review(command.iter().map(|arg| (*arg).into()).collect())
         } else {
             Remedy::None
@@ -1230,6 +1236,41 @@ mod routing_tests {
             assert!(card.detail.contains("installation that started it"));
             assert_eq!(card.remedy, Remedy::Doc(PREVIEW_DAEMON_DOC.into()));
         }
+    }
+
+    #[test]
+    fn unreadable_daemon_version_preserves_the_warning_without_a_repair() {
+        let status = serde_json::json!({
+            "status":"incompatible", "running":true, "api_compatible":false, "version":null
+        });
+        let mut report = derive(
+            Ok("5.0.0-next.41"),
+            None,
+            None,
+            Some(&status),
+            &[],
+            Platform::Mac,
+        );
+        add_install_checks(
+            &mut report,
+            Ok(DoctorReport {
+                checks: vec![DoctorCheck {
+                    id: "install-daemon-version".into(),
+                    status: "warn".into(),
+                    detail: "Version unknown".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        let check = report
+            .cards
+            .iter()
+            .find(|card| card.id == "install-daemon-version")
+            .unwrap();
+        assert_eq!(check.status, Status::NeedsAttention);
+        assert_eq!(check.detail, "Version unknown");
+        assert_eq!(check.remedy, Remedy::None);
     }
 
     #[test]

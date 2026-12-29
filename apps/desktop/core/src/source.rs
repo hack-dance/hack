@@ -1199,6 +1199,43 @@ pub(crate) fn read_daemon_status(
     serde_json::from_str(&out).map_err(|e| format!("hack daemon status: {e}"))
 }
 
+/// A failed project read can offer Restart even for a matching daemon.
+/// Never infer a safe replacement from a partial report or a cached version.
+fn check_restart_versions(report: &serde_json::Value) -> Result<(), String> {
+    const UNKNOWN: &str =
+        "Could not verify the running hackd and selected CLI versions. Check again.";
+    let version = report["version"].as_str().ok_or(UNKNOWN)?.trim();
+    let cli = report["cli_version"].as_str().ok_or(UNKNOWN)?.trim();
+    if version.is_empty()
+        || cli.is_empty()
+        || crate::setup::daemon_running(report) != Some(true)
+        || report["api_reachable"] == false
+        || report["stale"] == true
+    {
+        return Err(UNKNOWN.into());
+    }
+    if version != cli && UpdateSide::for_versions(version, cli) != UpdateSide::Daemon {
+        return Err(mismatch_text(version, cli));
+    }
+    if !report["start_refusal"].is_null() && report["start_refusal"] != "" {
+        return Err(
+            "The selected CLI cannot start hackd. Check daemon status before restarting.".into(),
+        );
+    }
+    match (
+        report["status"].as_str(),
+        report["api_compatible"].as_bool(),
+    ) {
+        (Some("running"), Some(true)) if version == cli => Ok(()),
+        (Some("incompatible"), Some(false))
+            if compare_versions(version, cli) == Some(std::cmp::Ordering::Less) =>
+        {
+            Ok(())
+        }
+        _ => Err(UNKNOWN.into()),
+    }
+}
+
 pub(crate) fn trusted_tool_path(path: &Path, uid: u32, directory: bool) -> Option<PathBuf> {
     trusted_tool_path_with(path, uid, directory, |_, _| false)
 }
@@ -2986,17 +3023,9 @@ impl Source for LiveSource {
         // restarted by this install and no other.
         let runner = checked_daemon_runner(&self.runner.fixed())
             .map_err(|e| format!("Could not {} hackd: {e}", action.command()))?;
-        // A direct runner has no install discovery and runs just the requested
-        // command. With discovery, recheck a shared socket or a preview that
-        // could have changed versions since the action was drawn.
-        if action == DaemonRecovery::Restart
-            && self.cli_choice().is_some_and(|choice| {
-                choice.installs.len() > 1
-                    || choice
-                        .selected
-                        .is_some_and(|i| i.channel == crate::cli_choice::Channel::Prerelease)
-            })
-        {
+        // A launcher can change in place, even when it is the only install.
+        // Use one fresh report from the pinned CLI for both versions and the socket.
+        if action == DaemonRecovery::Restart {
             let report = read_daemon_status(&runner, Self::DAEMON_STATUS)?;
             let (daemon, _) = Self::reported_daemon(&runner, &report).ok_or(
                 "Could not verify which hackd the selected CLI would restart. Check again.",
@@ -3006,15 +3035,7 @@ impl Source for LiveSource {
                     "Cannot restart hackd because {other} shares this home. Check again."
                 ));
             }
-            // The channel or daemon may have changed since the action was drawn.
-            if let (Some(version), Some(cli)) =
-                (report["version"].as_str(), report["cli_version"].as_str())
-                && version != cli
-                && report["api_compatible"].as_bool() != Some(true)
-                && UpdateSide::for_versions(version, cli) != UpdateSide::Daemon
-            {
-                return Err(mismatch_text(version, cli));
-            }
+            check_restart_versions(&report)?;
         }
         let (stdout, stderr, code) = runner
             .run_raw(
@@ -7288,6 +7309,74 @@ exit 1
         );
         server.join().unwrap();
         std::fs::remove_dir_all(parent).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_rechecks_a_single_launcher_and_rejects_uncertain_ownership() {
+        use crate::cli_choice::{Channel, Choice, Install};
+        use serde_json::json;
+        let dir = private_temp_dir("restart-preflight");
+        let hack = dir.join("hack");
+        crate::test_support::script(
+            &hack,
+            r#"#!/bin/sh
+case "$*" in
+  "daemon status --json") /bin/cat "$HACK_HOME/status"; exit 1 ;;
+  "daemon restart --no-interactive") echo restart >> "$HACK_HOME/called" ;;
+  *) exit 2 ;;
+esac
+"#,
+        );
+        let src = LiveSource::new(fixture_runner(&hack), None);
+        let direct = src.pinned().unwrap();
+        *src.cache.choice.lock().unwrap() = Some(Choice::pick(
+            vec![Install {
+                name: "hack".into(),
+                path: hack.clone(),
+                channel: Channel::Stable,
+            }],
+            Some(&hack),
+        ));
+        let selected = src.pinned().unwrap();
+        let original = json!({
+            "status": "incompatible", "running": true, "api_compatible": false,
+            "socket_path": dir.join("socket"), "version": "4.3.0", "cli_version": "5.0.0"
+        });
+        let write = |status: &serde_json::Value| {
+            std::fs::write(dir.join("status"), status.to_string()).unwrap();
+        };
+        write(&original);
+        selected.recover_daemon(DaemonRecovery::Restart).unwrap();
+        for (key, value) in [
+            ("version", json!("5.1.0")),
+            ("cli_version", json!("5.0.0-next.41")),
+            ("version", json!(null)),
+            ("version", json!(" ")),
+            ("version", json!("5.0.0")),
+            ("cli_version", json!(null)),
+            ("start_refusal", json!("use the owner")),
+            ("status", json!("starting")),
+            ("api_reachable", json!(false)),
+        ] {
+            let mut changed = original.clone();
+            changed[key] = value;
+            write(&changed);
+            assert!(
+                selected.recover_daemon(DaemonRecovery::Restart).is_err(),
+                "{changed}"
+            );
+        }
+        let mut legacy = original;
+        legacy.as_object_mut().unwrap().remove("cli_version");
+        write(&legacy);
+        for source in [direct, selected] {
+            assert!(source.recover_daemon(DaemonRecovery::Restart).is_err());
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("called")).unwrap(),
+            "restart\n"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

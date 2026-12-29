@@ -74,6 +74,8 @@ try {
         return [name, hash] as const;
       })
   );
+  const license = await sha256(join(root, "LICENSE"));
+  require(sums.get("LICENSE") === license, "archive license matches source");
   for (const name of [
     "hack",
     "hack-rust",

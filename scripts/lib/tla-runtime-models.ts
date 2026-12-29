@@ -892,6 +892,13 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "direct-gc",
+    module: "DirectGC",
+    states: 21,
+    invariant: "Preserve",
+    fields: ['launch = "selecting"', "parent = FALSE", "disk = FALSE"],
+  },
+  {
     name: "direct-build",
     module: "DirectBuild",
     states: 584,

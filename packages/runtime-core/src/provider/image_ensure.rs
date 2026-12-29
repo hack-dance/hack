@@ -463,6 +463,8 @@ fn make_archive_room(
     }
     let _graph_lease = lifecycle::graph_inventory_lease(candidate)?;
     let referenced = super::image_build::reclaim::referenced_images(candidate)?;
+    let runtime = std::cell::OnceCell::new();
+    let mut projected = BTreeMap::new();
     let mut eligible = Vec::new();
     let mut referenced_bytes = 0;
     for entry in fs::read_dir(root).map_err(state::io)? {
@@ -494,7 +496,24 @@ fn make_archive_room(
             .metadata()
             .and_then(|m| m.modified())
             .map_err(state::io)?;
-        eligible.push((modified, dir, receipt.archive_bytes));
+        // A surviving import receipt alone cannot prove a disk survived GC.
+        // A failed inspection leaves the archive in the ordinary LRU class.
+        let duplicate = *projected
+            .entry(receipt.image_id.clone())
+            .or_insert_with(|| {
+                runtime
+                    .get_or_init(|| super::direct_vmm::DirectVmmRuntime::resolve(candidate).ok())
+                    .as_ref()
+                    .is_some_and(|runtime| {
+                        super::direct_project::images::projection_present(
+                            candidate,
+                            runtime,
+                            &receipt.image_id,
+                        )
+                        .unwrap_or(false)
+                    })
+            });
+        eligible.push((!duplicate, modified, dir, receipt.archive_bytes));
     }
     if referenced_bytes + incoming > budget || (count == MAX_ARCHIVES && eligible.is_empty()) {
         return Err(CandidateError::new(
@@ -510,7 +529,7 @@ fn make_archive_room(
         .ok_or_else(|| refused("Archive cache parent is missing."))?;
     let retired = root.with_file_name(".image-archive-retired");
     remove_retired_archive(&retired)?;
-    for (_, victim, size) in eligible {
+    for (_, _, victim, size) in eligible {
         if count < MAX_ARCHIVES && bytes + incoming <= budget {
             break;
         }
@@ -2322,6 +2341,60 @@ mod tests {
         assert_eq!(usage(&f.1, &root).unwrap(), (5, 42));
         // Budget changes apply at publication. Existing entries remain readable.
         assert!(sized_image(&f.1, 1, 7, 7).unwrap().archive_reused);
+    }
+
+    #[test]
+    fn eviction_prefers_a_newer_verified_direct_copy_but_not_a_stale_proof_or_busy_archive() {
+        let f = Fixture::new();
+        let root = f.1.state_root.join("artifacts/images");
+        let dir = |n| root.join(key(&pin(n)));
+        let bin = f.1.state_root.join("providers/hack-vmm/bin");
+        let proofs = f.1.state_root.join("artifacts/direct-images");
+        for path in [&bin, &proofs, &f.1.state_root.join("cache/erofs-store")] {
+            state::private_directory(path).unwrap();
+        }
+        for name in ["hack-vmm", "hack-image-store"] {
+            let file = bin.join(name);
+            fs::write(
+                &file,
+                format!(
+                    r#"#!/bin/sh
+[ "$1" = inspect ] || exit 1
+if [ "$5" = "sha256:{:064x}" ]; then
+    echo '{{"present":false}}'
+else
+    echo '{{"present":true}}'
+fi
+"#,
+                    1
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for n in 0..4 {
+            sized_image(&f.1, n, 7, 28).unwrap();
+            let file = dir(n).join("receipt.json");
+            let mut receipt = read_receipt(&file).unwrap();
+            receipt.image_id = format!("sha256:{n:064x}");
+            state::write(&file, &receipt).unwrap();
+            open_receipt(&file)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n as u64))
+                .unwrap();
+            if n > 0 {
+                state::write(&proofs.join(format!("{n:064x}.json")), &serde_json::json!({
+                    "image":receipt.image_id, "bytes":4096, "sha256":"a".repeat(64), "defaults_sha256":"b".repeat(64)
+                })).unwrap();
+            }
+        }
+        let _reader = lock_archive_for_load(&dir(2)).unwrap();
+        sized_image(&f.1, 4, 7, 28).unwrap();
+        assert!(!dir(3).exists());
+        assert!(dir(0).exists() && dir(1).exists() && dir(2).exists());
+        sized_image(&f.1, 5, 7, 28).unwrap();
+        assert!(!dir(0).exists());
+        assert!(dir(1).exists() && dir(2).exists());
     }
 
     #[test]

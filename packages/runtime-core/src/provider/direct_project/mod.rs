@@ -30,6 +30,7 @@ pub mod authored;
 pub(super) mod images;
 mod ownership;
 mod plan;
+mod reclaim;
 pub(crate) mod routes;
 pub use routes::https;
 mod stack;
@@ -305,6 +306,7 @@ fn launch(
         runtime.check_host()?;
     }
     let original = prepared.execution_id(https)?;
+    let selection = reclaim::selecting(candidate, deadline)?;
     let built = prepared
         .builds
         .resolve(candidate, runtime, policy, live, deadline)?;
@@ -387,6 +389,11 @@ fn launch(
         .map(|s| (s.id.clone(), s.ports.iter().map(|p| p.guest_port).collect()))
         .collect();
     project.save()?;
+    // An in-place restart keeps the original attached disks.
+    if !restart {
+        reclaim::record(&project, &images)?;
+    }
+    drop(selection);
     let boot = stack::start(candidate, runtime, &project, &manifest, timeout, restart)?;
     project.owner.boot = Some(boot);
     project.save()?;
@@ -434,7 +441,7 @@ pub fn dispatch(
         return Err(changed());
     }
     let runtime = DirectVmmRuntime::resolve(candidate)?;
-    match action {
+    let result = match action {
         "up" | "restart" => launch(
             candidate,
             req,
@@ -448,7 +455,12 @@ pub fn dispatch(
         "ps" => stack::report(&project, stack::status(candidate, &runtime, &project)?),
         "exec" | "logs" => stack::query(candidate, &runtime, &project, action, req),
         _ => Err(invalid()),
+    };
+    if result.is_ok() && matches!(action, "up" | "down") {
+        // Maintenance must not turn a completed transition into a failure.
+        let _ = reclaim::collect(candidate, runtime.image_store());
     }
+    result
 }
 
 #[cfg(test)]

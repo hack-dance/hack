@@ -3540,7 +3540,8 @@ are resolved on each call; a warm explicit digest needs no registry request.
 It accepts the [image policy flags](#registry-image-acquisition-without-docker).
 The cache holds at most 64 archives within its configured budget (16 GiB by
 default). When publishing a verified archive would exceed either limit, the cache
-evicts the least recently used unreferenced archives until it fits. Recorded runs,
+evicts unreferenced archives with a verified Direct EROFS copy first, then
+other unreferenced archives. Each group uses least recently used order. Recorded runs,
 retained graphs and active archive readers protect their entries. If they leave
 too little room, `image_archive_cache_budget` reports the incoming and protected
 byte counts. Incomplete or conflicting entries require inspection.

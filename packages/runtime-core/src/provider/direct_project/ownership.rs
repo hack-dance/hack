@@ -186,10 +186,31 @@ pub struct Owner {
 
 pub struct Enrollment {
     _lease: state::Lock,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     stack: PathBuf,
     pub owner: Owner,
     pub id: String,
+}
+
+pub(super) fn inventory_owner(
+    candidate: &Candidate,
+    root: &Path,
+) -> Result<(Owner, PathBuf), CandidateError> {
+    state::check_private_directory(root)?;
+    let owner: Owner = state::read(&root.join("owner.json"))?;
+    if owner.version != 1
+        || !hex(&owner.token, 32)
+        || root.file_name() != Some(owner.namespace.as_ref())
+        || root.join("owner.pending").try_exists().map_err(state::io)?
+        || (owner.phase == Phase::Idle && owner.boot.is_some())
+    {
+        return Err(changed());
+    }
+    let stack = project_stack_dir(candidate, &format!("d{}", &owner.token[..16]))?;
+    if owner.stack != Directory::read(&stack)? {
+        return Err(changed());
+    }
+    Ok((owner, stack))
 }
 
 fn project_root(candidate: &Candidate, scope: &Scope) -> Result<PathBuf, CandidateError> {

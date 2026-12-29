@@ -302,6 +302,7 @@ impl ImageStoreCli {
         max_bytes: Option<u64>,
         pinned_refs: &[String],
         dry_run: bool,
+        inventory: std::fs::File,
     ) -> Result<serde_json::Value, CandidateError> {
         let mut args = vec![
             "gc".to_owned(),
@@ -320,13 +321,22 @@ impl ImageStoreCli {
         if dry_run {
             args.push("--dry-run".to_owned());
         }
-        self.invoke_json(&args)
+        // GC never reads stdin. Pass the flock through exec so even a killed
+        // parent cannot admit a new launch while this child still unlinks.
+        self.invoke_with_input(&args, inventory.into())
     }
 
     fn invoke_json(&self, args: &[String]) -> Result<serde_json::Value, CandidateError> {
+        self.invoke_with_input(args, std::process::Stdio::null())
+    }
+
+    fn invoke_with_input(
+        &self,
+        args: &[String],
+        input: std::process::Stdio,
+    ) -> Result<serde_json::Value, CandidateError> {
         let mut cmd = process::clean_command(&self.binary);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = process::capture(cmd.args(&arg_refs), IMAGE_STORE_TIMEOUT)?;
+        let output = process::capture_with_stdin(cmd.args(args), IMAGE_STORE_TIMEOUT, input)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]);
             return Err(CandidateError::new(

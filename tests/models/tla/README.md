@@ -1,5 +1,11 @@
 # Runtime state models
 
+## Collecting Direct VM images
+
+[DirectGC](direct-gc/COVERAGE.md) checks that a launch keeps its disk
+even if the command that started cleanup exits. TLC explores 21 states.
+The negative control drops the collector's inherited lock.
+
 ## Starting a Direct VM from a Dockerfile
 
 [DirectBuild](direct-build/COVERAGE.md) checks engine selection, worker

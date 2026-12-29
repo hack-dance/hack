@@ -57,10 +57,12 @@ if test -z "$resume"; then mkdir "$root"; fi
 printf '%s' "$1" > "$root/owner"
 printf '%s' "$2" > "$root/identity"
 apk add --no-network --no-cache --no-scripts --no-logfile "$4"/*.apk >/dev/null
+# Hash each package's files in listing order without starting a process per file.
+# Keep path boundaries exact and let pipefail reject a partial inventory.
 for package in $packages; do
  apk info -L "$package" | sed '1d' | while IFS= read -r path; do
-  if test -n "$path" && test -f "/$path"; then sha256sum "/$path"; fi
- done
+  if test -n "$path" && test -f "/$path"; then printf '%s\0' "/$path"; fi
+ done | xargs -0 -r sha256sum
 done > "$root/files"
 test -s "$root/files"
 apk info -v | sort | sha256sum | cut -d ' ' -f 1 > "$root/inventory"

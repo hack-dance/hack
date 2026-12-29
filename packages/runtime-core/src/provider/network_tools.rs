@@ -1,6 +1,7 @@
 //! Pinned guest-only networking dependencies, installed before Docker discovers capabilities.
-use super::{source_sync, state};
+use super::state;
 use crate::{Candidate, CandidateError};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -362,13 +363,7 @@ pub(super) fn provision(
     }
     for ((name, hash), bytes) in PACKAGES.iter().zip(archives) {
         let target = format!("{stage}/{name}");
-        execute("(set -C; : > \"$1\")", &[&target], None)?;
-        source_sync::upload_with(execute, &target, &bytes)?;
-        execute(
-            "test \"$(sha256sum \"$1\" | cut -d ' ' -f 1)\" = \"$2\"; apk verify \"$1\" >/dev/null",
-            &[&target, hash],
-            None,
-        )?;
+        stage_archive(execute, &target, hash, &bytes)?;
     }
     execute(
         include_str!("guest-network-tools.sh"),
@@ -382,6 +377,48 @@ pub(super) fn provision(
     )?;
     if result.trim() != "ready" {
         return Err(error("Networking installation was not verified."));
+    }
+    Ok(())
+}
+
+/// APKs are already compressed. Send their pinned bytes directly into the private
+/// staging directory, creating the file on the first chunk and verifying it on
+/// the last. A failed chunk aborts provisioning before the installer can run.
+fn stage_archive(
+    execute: &mut impl FnMut(&str, &[&str], Option<&str>) -> Result<String, CandidateError>,
+    target: &str,
+    hash: &str,
+    bytes: &[u8],
+) -> Result<(), CandidateError> {
+    // 28 KiB of base64 fits the agent's 32 KiB stdin limit.
+    const CHUNK: usize = 21 * 1024;
+    if bytes.is_empty() {
+        return Err(error("Cannot stage an empty networking archive."));
+    }
+    for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+        let offset = index * CHUNK;
+        execute(
+            r#"set -eu
+test ! -L "$1"
+if test "$2" = 0; then (umask 077; set -C; : > "$1"); fi
+test -f "$1"
+test "$(stat -c %s "$1")" = "$2"
+base64 -d >> "$1"
+if test "$3" = "$4"; then
+ test "$(stat -c %s "$1")" = "$4"
+ sum=$(sha256sum "$1")
+ test "${sum%% *}" = "$5"
+ apk --repositories-file /dev/null verify "$1" >/dev/null
+fi"#,
+            &[
+                target,
+                &offset.to_string(),
+                &(offset + chunk.len()).to_string(),
+                &bytes.len().to_string(),
+                hash,
+            ],
+            Some(&STANDARD.encode(chunk)),
+        )?;
     }
     Ok(())
 }
@@ -508,6 +545,68 @@ mod tests {
     }
 
     #[test]
+    fn archive_chunks_preserve_bytes_and_verify_only_the_complete_file() {
+        use std::process::Command;
+        // Exercise the guest shell with a signature verifier that records its input.
+        // The two utility wrappers give macOS the guest's command-line spelling.
+        let fixture = Fixture::new();
+        let stage = |name: &str, bytes: &[u8], hash: &str, reject: bool| {
+            let target = fixture.0.join(name);
+            let mut calls = 0;
+            let result = stage_archive(
+                &mut |script, args, input| {
+                    calls += 1;
+                    let script = format!(
+                        r#"
+if test "$(uname)" = Darwin; then
+stat() {{ wc -c < "$3" | tr -d ' '; }}
+sha256sum() {{ shasum -a 256 "$1"; }}
+fi
+apk() {{
+ test "$1 $2 $3" = "--repositories-file /dev/null verify"
+ cat "$4" >> verified
+ test "$REJECT" = false
+}}
+{script}"#
+                    );
+                    let chunk = input.unwrap().as_bytes();
+                    assert!(chunk.len() <= 32 * 1024);
+                    let stdin = fixture.0.join("chunk");
+                    fs::write(&stdin, chunk).unwrap();
+                    let status = Command::new("/bin/sh")
+                        .current_dir(&fixture.0)
+                        .env("REJECT", reject.to_string())
+                        .args(["-c", &script, "stage"])
+                        .args(args)
+                        .stdin(File::open(stdin).unwrap())
+                        .status()
+                        .unwrap();
+                    if !status.success() {
+                        return Err(error("stage refused"));
+                    }
+                    Ok(String::new())
+                },
+                target.to_str().unwrap(),
+                hash,
+                bytes,
+            );
+            result.map(|_| calls)
+        };
+        let verified = fixture.0.join("verified");
+        let bytes = [0, 255, 10, 42].repeat(12_000);
+        let hash = format!("{:x}", crate::Hex(Sha256::digest(&bytes)));
+        assert!(stage("empty", &[], &hash, false).is_err());
+        assert!(stage("wrong", &bytes, &"0".repeat(64), false).is_err());
+        assert!(!verified.exists());
+        assert_eq!(stage("good", &bytes, &hash, false).unwrap(), 3);
+        assert_eq!(fs::read(&verified).unwrap(), bytes);
+        assert!(stage("good", &bytes, &hash, false).is_err());
+        assert_eq!(fs::read(fixture.0.join("good")).unwrap(), bytes);
+        assert!(stage("unsigned", &bytes, &hash, true).is_err());
+        assert_eq!(fs::read(verified).unwrap(), bytes.repeat(2));
+    }
+
+    #[test]
     fn archives_reject_corruption_aliases_and_public_files() {
         let root = crate::private_test_root(
             &std::env::temp_dir().canonicalize().unwrap(),
@@ -578,7 +677,7 @@ case "$1" in
   info)
     case "$2" in
       -e) grep -qx "$3" "$installed" ;;
-      -L) printf '%s-1.0 contains:\nusr/lib/%s.so\n\n' "$3" "$3" ;;
+      -L) printf '%s-1.0 contains:\nusr/lib/%s.so\nusr/lib/%s extra.so\n\n' "$3" "$3" "$3" ;;
       -v) sed 's/$/-1.0/' "$installed" ;;
       *) exit 98 ;;
     esac ;;
@@ -588,6 +687,7 @@ case "$1" in
       case "$file" in
         *.apk) name=$(basename "$file" .apk)
           mkdir -p "$FAKE_ROOT/usr/lib"; printf '%s' "$name" > "$FAKE_ROOT/usr/lib/$name.so"
+          cp "$FAKE_ROOT/usr/lib/$name.so" "$FAKE_ROOT/usr/lib/$name extra.so"
           grep -qx "$name" "$installed" || echo "$name" >> "$installed" ;;
       esac
     done ;;
@@ -725,7 +825,9 @@ esac
 
             let guest = Guest::new("changed");
             guest.stdout("owner-a", "install");
-            fs::write(guest.dir.join("root/usr/lib/libmnl.so"), b"changed").unwrap();
+            let files = fs::read_to_string(guest.receipt().join("files")).unwrap();
+            assert_eq!(files.lines().count(), 8);
+            fs::write(guest.dir.join("root/usr/lib/libmnl extra.so"), b"changed").unwrap();
             assert!(!guest.run("owner-a", "check").status.success());
         }
     }

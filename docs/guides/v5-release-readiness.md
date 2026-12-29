@@ -48,6 +48,10 @@ into the stable default or switch active projects to create a readiness claim.
 | Qualify rollback and staged rollout | Retained working software selection, explicit project/data compatibility, staged reversible project opt-in and measured acceptance | Software rollback is not data rollback. Refusal by an older candidate is not a successful rollback. |
 | Publish or promote | Exact version/channel/SHA/artifact plus remaining checks and explicit approval | No blanket waiver, active-project switch or DNS/deployment authority. |
 
+The stable archive includes the repository’s `LICENSE` beside `README.md`.
+The four host checks verify the file against `SHA256SUMS` and compare its
+digest with the source checkout. Check third-party notices separately.
+
 This document supplies the reproducible gate structure for v5 distribution,
 agent integration, plugin guidance, MCP workflows, and agent cost checks.
 

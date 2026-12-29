@@ -423,6 +423,7 @@ pub fn dispatch(
         "up" | "restart" | "down" | "ps" | "exec" | "logs" => (),
         _ => return Err(invalid()),
     }
+    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
     let project = Enrollment::open(
         candidate,
         &req.scope,
@@ -456,11 +457,9 @@ pub fn dispatch(
         "exec" | "logs" => stack::query(candidate, &runtime, &project, action, req),
         _ => Err(invalid()),
     };
-    if result.is_ok() && matches!(action, "up" | "down") {
-        // Maintenance must not turn a completed transition into a failure.
-        let _ = reclaim::collect(candidate, runtime.image_store());
-    }
-    result
+    reclaim::after(action, result, deadline, || {
+        reclaim::collect(candidate, runtime.image_store())
+    })
 }
 
 #[cfg(test)]

@@ -148,6 +148,14 @@ pub(in crate::provider) fn retain_outputs(
             return Err(invalid());
         }
         state::check_private_directory(&entry.path())?;
+        if entry
+            .path()
+            .join("image.pending")
+            .try_exists()
+            .map_err(state::io)?
+        {
+            return Err(invalid());
+        }
         if let Some(receipt) = Receipt::read(&entry.path().join("image.json"), &key)? {
             pins.insert(receipt.config);
         }

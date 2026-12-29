@@ -71,10 +71,23 @@ pub(super) fn record(project: &Enrollment, plan: &StackImagePlan) -> Result<(), 
         &project.root.join("images.json"),
         &project
             .root
-            .join(format!("images-{}.pending", state::scratch_id()?)),
+            .join(format!("images-{run}-{}.pending", state::scratch_id()?)),
         &Selection::new(&project.owner.token, run, plan),
         &|| Ok(()),
     )
+}
+
+/// Leave the frontend's transport allowance for delivery of the reply.
+pub(super) fn after(
+    action: &str,
+    result: Result<serde_json::Value, CandidateError>,
+    deadline: Instant,
+    cleanup: impl FnOnce() -> Result<(), CandidateError>,
+) -> Result<serde_json::Value, CandidateError> {
+    if result.is_ok() && matches!(action, "up" | "down") && Instant::now() < deadline {
+        let _ = cleanup();
+    }
+    result
 }
 
 pub(super) fn collect(candidate: &Candidate, binary: &ImageStoreCli) -> Result<(), CandidateError> {
@@ -98,6 +111,16 @@ pub(super) fn collect(candidate: &Candidate, binary: &ImageStoreCli) -> Result<(
             }
             continue;
         };
+        // A partial write for the current boot makes its pin set uncertain.
+        // Previous attempts never reached start and cannot block a new run.
+        let prefix = format!("images-{run}-");
+        for file in fs::read_dir(&root).map_err(state::io)? {
+            let name = file.map_err(state::io)?.file_name();
+            let name = name.to_str().ok_or_else(changed)?;
+            if name.starts_with(&prefix) && name.ends_with(".pending") {
+                return Err(changed());
+            }
+        }
         let selection: Selection = state::read(&root.join("images.json"))?;
         if selection.token != owner.token
             || selection.run != run
@@ -150,6 +173,31 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, time::Duration};
 
     #[test]
+    fn only_successful_up_and_down_with_time_left_attempt_cleanup_and_keep_the_reply() {
+        let attempts = std::cell::Cell::new(0);
+        let fail = || {
+            attempts.set(attempts.get() + 1);
+            Err(changed())
+        };
+        let later = Instant::now() + Duration::from_secs(5);
+        for action in ["up", "down"] {
+            assert!(after(action, Err(changed()), later, fail).is_err());
+            assert_eq!(
+                after(action, Ok(json!(1)), Instant::now(), fail).unwrap(),
+                1
+            );
+        }
+        for action in ["restart", "ps", "exec", "logs"] {
+            after(action, Ok(json!(1)), later, fail).unwrap();
+        }
+        assert_eq!(attempts.get(), 0);
+        for action in ["up", "down"] {
+            assert_eq!(after(action, Ok(json!(2)), later, fail).unwrap(), 2);
+        }
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
     fn collection_protects_live_idle_and_build_disks_and_refuses_incomplete_inventory() {
         let root =
             crate::private_test_root(&std::env::temp_dir().canonicalize().unwrap(), "direct-gc");
@@ -185,6 +233,12 @@ mod tests {
         };
         let (idle, idle_plan) = enroll(1, Phase::Idle);
         let (_live, live_plan) = enroll(2, Phase::Running);
+        let (mut fresh, _) = enroll(5, Phase::Idle);
+        fresh.owner.run = None;
+        fresh.owner.services.clear();
+        fresh.save().unwrap();
+        fs::remove_file(fresh.root.join("images.json")).unwrap();
+        image_tag_store::protect_service_image(&candidate, &id(6)).unwrap();
         let key = "a".repeat(64);
         let build = candidate
             .state_root
@@ -205,6 +259,13 @@ case "$1" in
   plan-stack) cat "$3/plan" ;;
   gc) test -d /dev/fd/0 || exit 9
       printf '%s\n' "$@" > "$3/args"
+      if [ -f "$3/hold" ]; then
+          # Keep only the grandchild's duplicate of the lease after GC returns.
+          exec 3<&0
+          (i=0; while [ -f "$3/hold" ] && [ "$i" -lt 100 ]; do
+              sleep 0.05; i=$((i+1))
+          done) <&3 >/dev/null 2>&1 &
+      fi
       echo '{}' ;;
   *) exit 1 ;;
 esac
@@ -216,18 +277,25 @@ esac
         let gc = || collect(&candidate, &binary);
         let args = store.join("args");
         state::write(&store.join("plan"), &live_plan).unwrap();
-        let selecting = selecting(&candidate, Instant::now() + Duration::from_secs(1)).unwrap();
+        let reader = selecting(&candidate, Instant::now() + Duration::from_secs(1)).unwrap();
         assert_eq!(gc().unwrap_err().code, "provider_busy");
-        drop(selecting);
+        drop(reader);
+        let hold = store.join("hold");
+        fs::write(&hold, b"").unwrap();
         gc().unwrap();
+        let busy = inventory(&candidate, libc::LOCK_SH);
+        fs::remove_file(hold).unwrap();
+        assert_eq!(busy.unwrap_err().code, "provider_busy");
+        drop(selecting(&candidate, Instant::now() + Duration::from_secs(5)).unwrap());
         assert_eq!(
             fs::read_to_string(&args).unwrap(),
             format!(
-                "gc\n--store\n{}\n--json\n--max-bytes\n17179869184\n--pin-ref\n{}\n--pin-ref\n{}\n--pin-ref\n{}\n",
+                "gc\n--store\n{}\n--json\n--max-bytes\n17179869184\n--pin-ref\n{}\n--pin-ref\n{}\n--pin-ref\n{}\n--pin-ref\n{}\n",
                 store.display(),
                 id(1),
                 id(2),
-                id(3)
+                id(3),
+                id(6)
             )
         );
         fs::remove_file(&args).unwrap();
@@ -239,6 +307,21 @@ esac
         fs::remove_file(idle.root.join("images.json")).unwrap();
         assert!(gc().is_err());
         record(&idle, &idle_plan).unwrap();
+        for pending in [
+            idle.root.join("owner.pending"),
+            idle.root.join(format!("images-{:032x}-partial.pending", 1)),
+            build.join("image.pending"),
+        ] {
+            fs::write(&pending, b"{").unwrap();
+            assert!(gc().is_err());
+            // An interrupted pin writer cannot prevent a retry.
+            record(&idle, &idle_plan).unwrap();
+            fs::remove_file(pending).unwrap();
+        }
+        let unknown = stacks_root(&candidate).join("unknown");
+        state::private_directory(&unknown).unwrap();
+        assert!(gc().is_err());
+        fs::remove_dir(unknown).unwrap();
         fs::write(receipt, b"{").unwrap();
         assert!(gc().is_err());
         assert!(!args.exists());

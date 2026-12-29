@@ -456,6 +456,7 @@ fn make_archive_room(
     root: &Path,
     incoming: u64,
     budget: u64,
+    resolve: impl FnOnce() -> Option<super::direct_vmm::ImageStoreCli>,
 ) -> Result<(), CandidateError> {
     let (mut count, mut bytes) = usage(candidate, root)?;
     if count < MAX_ARCHIVES && bytes + incoming <= budget {
@@ -463,9 +464,7 @@ fn make_archive_room(
     }
     let _graph_lease = lifecycle::graph_inventory_lease(candidate)?;
     let referenced = super::image_build::reclaim::referenced_images(candidate)?;
-    let store = super::direct_vmm::DirectVmmRuntime::resolve(candidate)
-        .ok()
-        .map(|runtime| runtime.image_store().maintenance());
+    let store = resolve();
     let mut projected = BTreeMap::new();
     let mut eligible = Vec::new();
     let mut referenced_bytes = 0;
@@ -1693,7 +1692,17 @@ fn ensure_pinned_coordinated(
                 "Conflicting image cache entry; no entry was adopted or removed.",
             ));
         }
-        make_archive_room(candidate, &root, receipt.archive_bytes, policy.cache_limit)?;
+        make_archive_room(
+            candidate,
+            &root,
+            receipt.archive_bytes,
+            policy.cache_limit,
+            || {
+                super::direct_vmm::DirectVmmRuntime::resolve(candidate)
+                    .ok()
+                    .map(|runtime| runtime.image_store().maintenance())
+            },
+        )?;
         fs::rename(dir, &target).map_err(state::io)?;
         fs::File::open(&root)
             .and_then(|dir| dir.sync_all())
@@ -2347,32 +2356,25 @@ mod tests {
         let f = Fixture::new();
         let root = f.1.state_root.join("artifacts/images");
         let dir = |n| root.join(key(&pin(n)));
-        let bin = f.1.state_root.join("providers/hack-vmm/bin");
         let proofs = f.1.state_root.join("artifacts/direct-images");
-        for path in [&bin, &proofs, &f.1.state_root.join("cache/erofs-store")] {
-            state::private_directory(path).unwrap();
-        }
-        for name in ["hack-vmm", "hack-image-store"] {
-            let file = bin.join(name);
-            fs::write(
-                &file,
-                format!(
-                    r#"#!/bin/sh
+        state::private_directory(&proofs).unwrap();
+        state::private_directory(&f.1.state_root.join("cache/erofs-store")).unwrap();
+        let script = f.0.join("inspect");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
 [ "$1" = inspect ] || exit 1
-if [ "$5" = "sha256:{:064x}" ]; then
-    echo '{{"present":false}}'
-else
-    echo '{{"present":true}}'
-fi
+case "$5" in
+    *1) echo '{"present":false}' ;;
+    *4) exit 1 ;;
+    *) echo '{"present":true}' ;;
+esac
 "#,
-                    1
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        for n in 0..4 {
-            sized_image(&f.1, n, 7, 28).unwrap();
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        for n in 0..8 {
+            sized_image(&f.1, n, 7, 56).unwrap();
             let file = dir(n).join("receipt.json");
             let mut receipt = read_receipt(&file).unwrap();
             receipt.image_id = format!("sha256:{n:064x}");
@@ -2382,18 +2384,32 @@ fi
                 .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n as u64))
                 .unwrap();
             if n > 0 {
-                state::write(&proofs.join(format!("{n:064x}.json")), &serde_json::json!({
+                let proof = proofs.join(format!("{n:064x}.json"));
+                state::write(&proof, &serde_json::json!({
                     "image":receipt.image_id, "bytes":4096, "sha256":"a".repeat(64), "defaults_sha256":"b".repeat(64)
                 })).unwrap();
+                if n == 5 {
+                    fs::write(proof, b"{").unwrap();
+                }
             }
         }
+        let graph = f.1.state_root.join("run/native-graphs/fixture");
+        state::private_directory(&graph).unwrap();
+        fs::write(graph.join("state.json"), pin(3)).unwrap();
         let _reader = lock_archive_for_load(&dir(2)).unwrap();
-        sized_image(&f.1, 4, 7, 28).unwrap();
-        assert!(!dir(3).exists());
-        assert!(dir(0).exists() && dir(1).exists() && dir(2).exists());
-        sized_image(&f.1, 5, 7, 28).unwrap();
-        assert!(!dir(0).exists());
-        assert!(dir(1).exists() && dir(2).exists());
+        let _lease = state::Lock::acquire(&root).unwrap();
+        // 0 has no proof, 1 is missing, 2 is busy, 3 referenced, 4 fails
+        // inspection and 5 has a corrupt proof. Only 6 and 7 get priority.
+        for (incoming, victim) in [(7, 6), (14, 7), (21, 0)] {
+            make_archive_room(&f.1, &root, incoming, 56, || {
+                Some(super::super::direct_vmm::ImageStoreCli::from_binary(
+                    script.clone(),
+                ))
+            })
+            .unwrap();
+            assert!(!dir(victim).exists());
+            assert!((1..6).all(|n| dir(n).exists()));
+        }
     }
 
     #[test]

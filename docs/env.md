@@ -2325,9 +2325,15 @@ for each prerequisite executable. Doctor shows the full custom check and login
 commands, and marks executables found inside the project. Startup prints a
 notice the first time it uses such an executable.
 
-Checks run from the project root in their own process group, discard both output
-streams, and stop the group after ten seconds. Keep secrets
-out of command arguments. Hack can offer to run a login in an interactive
+Checks run from the project root in their own process group. Hack discards
+both output streams and limits each check to ten seconds. When a check exits,
+times out or is interrupted, Hack spends up to five more seconds stopping
+the group. This includes helpers that start during cancellation and stay in
+the group. A helper that starts its own group or session can keep running.
+If Hack cannot confirm that the group stopped, it warns you and cancels
+the startup request. Check for a remaining helper before retrying.
+
+Keep secrets out of command arguments. Hack can offer to run a login in an interactive
 terminal after a failed check. With `--no-interactive`, use the displayed
 command yourself and retry.
 

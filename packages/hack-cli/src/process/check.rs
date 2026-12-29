@@ -4,7 +4,7 @@
 use super::{Task, exit_ready};
 use std::{
     io,
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -35,33 +35,22 @@ fn live(data: &[u8], group: i32) -> Option<bool> {
     any.then_some(false)
 }
 
-fn settled(group: i32, end: Instant) -> bool {
-    let cancel = AtomicUsize::default();
-    loop {
-        // SAFETY: signal zero only queries whether the group exists.
-        if unsafe { libc::kill(-group, 0) } < 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return true;
-        }
-        let Some(remaining) = end.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        if let Some(path) = crate::host::processes::system_ps() {
-            let mut command = Command::new(path);
-            command
-                .env_clear()
-                .env("LC_ALL", "C")
-                .env("PATH", "/usr/bin:/bin")
-                .args(["-A", "-o", "pgid=,stat="]);
-            if Task::inspect(&mut command, &cancel, remaining).and_then(|data| live(&data, group))
-                == Some(false)
-            {
-                return true;
-            }
-        }
-        thread::sleep(Duration::from_millis(20));
+fn group_live(group: i32, end: Instant) -> Option<bool> {
+    // SAFETY: signal zero only queries whether the group exists.
+    if unsafe { libc::kill(-group, 0) } < 0
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return Some(false);
     }
+    let mut command = Command::new(crate::host::processes::system_ps()?);
+    command
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-A", "-o", "pgid=,stat="]);
+    let remaining = end.checked_duration_since(Instant::now())?;
+    let data = Task::inspect(&mut command, &AtomicUsize::default(), remaining)?;
+    live(&data, group)
 }
 
 pub(crate) fn quiet(
@@ -110,26 +99,61 @@ pub(crate) fn quiet(
     result.ok_or(Failure::Pending)
 }
 
-fn finish(child: &mut std::process::Child, limit: Duration) -> Option<ExitStatus> {
-    let group = child.id() as i32;
-    // SAFETY: setsid succeeded before exec. This is the only waiter and
-    // WNOWAIT above prevents this PID from being reused before the kill.
-    if group > 1 && exit_ready(child).is_ok() {
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
-        }
+fn stop_group(leader: &Child) {
+    // SAFETY: this is our private group. The only waiter still owns
+    // the leader's PID at every call, including after its exit.
+    unsafe {
+        libc::kill(-(leader.id() as i32), libc::SIGKILL);
+    }
+}
+
+fn finish(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    finish_with(child, limit, stop_group, group_live)
+}
+
+fn finish_with(
+    child: &mut Child,
+    limit: Duration,
+    mut stop: impl FnMut(&Child),
+    mut observe: impl FnMut(i32, Instant) -> Option<bool>,
+) -> Option<ExitStatus> {
+    let group = i32::try_from(child.id()).ok()?;
+    if group <= 1 {
+        return None;
     }
     let deadline = Instant::now() + limit;
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            _ => break None,
+    let mut retried_census = false;
+    // A helper can fork during the first signal. Wait without reaping,
+    // then sweep again while the leader still pins this group number.
+    loop {
+        let exited = exit_ready(child).ok()?;
+        stop(child);
+        if exited {
+            // Reserve time for the final observation even if ps stalls.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match observe(group, deadline - remaining / 2) {
+                Some(true) => {}
+                // Retry a transient failure once. A missing ps must not
+                // make every successful check wait out the deadline.
+                None if !retried_census => retried_census = true,
+                Some(false) | None => break,
+            }
         }
-    };
-    let stopped = result.is_some() && group > 1 && settled(group, deadline);
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 
-    if stopped { result } else { None }
+    // Only observe after reaping. The kernel can now reuse the number.
+    let status = child.try_wait().ok()??;
+    while observe(group, deadline) != Some(false) {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Some(status)
 }
 
 /// Start an isolated reader with no controlling terminal. Drain only stdout.
@@ -217,6 +241,84 @@ pub(crate) fn read_private(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
+
+    fn late_descendant(mut miss_census: bool) {
+        let mut leader = Command::new("/bin/sh")
+            .args(["-c", "trap '' HUP; (sleep 15 & wait) & exit 37"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let limit = Duration::from_secs(5);
+        let deadline = Instant::now() + limit;
+        while !exit_ready(&leader).unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut sweeps = 0;
+        let status = finish_with(
+            &mut leader,
+            limit,
+            |child| {
+                assert!(exit_ready(child).unwrap());
+                sweeps += 1;
+                // Model a fork escaping the first signal. The descendant
+                // and every later signal are real.
+                if sweeps > 1 {
+                    stop_group(child);
+                }
+            },
+            |group, end| {
+                if std::mem::take(&mut miss_census) {
+                    None
+                } else {
+                    group_live(group, end)
+                }
+            },
+        );
+        assert!(sweeps >= 2);
+        assert_eq!(status.unwrap().code(), Some(37));
+        assert_eq!(
+            exit_ready(&leader).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    fn a_late_descendant_is_stopped_before_reaping_the_leader() {
+        late_descendant(false);
+    }
+
+    #[test]
+    fn a_failed_first_census_does_not_abandon_a_late_descendant() {
+        late_descendant(true);
+    }
+
+    #[test]
+    fn an_unconfirmed_stop_still_reaps_the_leader() {
+        let mut leader = Command::new("/bin/sleep")
+            .arg("15")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let result = finish_with(
+            &mut leader,
+            Duration::from_millis(500),
+            stop_group,
+            |_, _| None,
+        );
+        assert!(result.is_none());
+        assert_eq!(
+            exit_ready(&leader).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
     #[test]
     fn a_missing_or_partial_census_is_inconclusive() {
         assert_eq!(live(b"", 123), None);

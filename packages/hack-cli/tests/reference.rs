@@ -910,6 +910,7 @@ fn attached_up_groups_streams_and_forwards_one_terminal_input() {
 case "$1" in
  info) echo fixture-daemon;;
  compose) case " $* " in
+  *" version "*) echo 2.36.2;;
   *" up "*)
     test -t 0 && ! test -t 1 && ! test -t 2 || exit 90
     printf '%s\000' "$@" >> "$HOME/actions"

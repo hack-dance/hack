@@ -216,3 +216,269 @@ fn branch_history(use_reference: bool) -> Vec<Value> {
 fn branch_opt_in_follows_the_explicit_instance() {
     branch_history(false);
 }
+
+// Use a pending Apple Silicon preview selection on all test hosts. The
+// missing Native executable must never be needed for retained Compose data.
+fn preview(f: &Fixture) -> std::process::Command {
+    let mut command = f.cmd();
+    command
+        .env("HACK_HOME", f.path.join("state"))
+        .env("HACK_CANDIDATE_DEFAULT", "native")
+        .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+        .env("HACK_CANDIDATE_CLI_HOME", f.path.join("preview"))
+        .env("HACK_CANDIDATE_NATIVE_HOME", f.path.join("preview/native"))
+        .env("HACK_NATIVE_BINARY", f.path.join("no-vm"))
+        .arg("--no-interactive");
+    command
+}
+
+fn inspect_preview(f: &Fixture) -> std::process::Output {
+    preview(f)
+        .args(["config", "get", "runtime.engine", "--json"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn generated_inputs_keep_a_stopped_project_on_compose_without_volumes() {
+    let f = marked();
+    assert!(cmd(&f, "down").output().unwrap().status.success());
+    let state: Value =
+        serde_json::from_slice(&fs::read(f.path.join(super::STATE)).unwrap()).unwrap();
+    assert_eq!(state["entries"], json!([]));
+    assert!(!f.path.join("live").exists());
+    let before = actions(&f);
+    let probe = inspect_preview(&f);
+    assert!(probe.status.success(), "{:?}", decode(&probe));
+    let choice = decode(&probe);
+    assert_eq!(choice["data"]["engine"], "compose");
+    assert_eq!(choice["data"]["engine_source"], "default");
+    assert_eq!(actions(&f), before);
+    let start = preview(&f).args(["up", "--json"]).output().unwrap();
+    assert!(start.status.success(), "{:?}", decode(&start));
+    assert!(f.path.join("live").exists());
+    assert_eq!(registered(&f)["projects"][0]["autostart"]["paused"], false);
+    assert!(!f.path.join("preview/projects.json").exists());
+    assert!(!actions(&f).contains("replay"));
+}
+
+#[test]
+fn branch_checks_the_main_copy_separately_before_and_after_its_first_launch() {
+    let f = marked();
+    assert!(cmd(&f, "down").output().unwrap().status.success());
+    let main = f.path.join(".hack/.internal/compose.runtime.override.yml");
+    let original = fs::read_to_string(&main).unwrap();
+    let rows = f.path.join("rows");
+    fs::write(
+        &rows,
+        fs::read_to_string(&rows)
+            .unwrap()
+            .replace("orchard", "orchard--qa"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let before = actions(&f);
+        fs::write(&main, original.replace("orchard", "another")).unwrap();
+        let refused = preview(&f)
+            .args(["up", "--branch", "qa", "--json"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert_eq!(decode(&refused)["error"]["code"], "E_COMPOSE_FAILED");
+        assert_eq!(actions(&f), before);
+        fs::write(&main, &original).unwrap();
+        for verb in ["up", "down"] {
+            let result = preview(&f)
+                .args([verb, "--branch", "qa", "--json"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}: {:?}", verb, decode(&result));
+            assert_eq!(fs::read_to_string(&main).unwrap(), original);
+            assert_eq!(registered(&f)["projects"][0]["autostart"]["paused"], true);
+        }
+    }
+    assert!(!actions(&f).contains("replay"));
+}
+
+#[test]
+fn stopping_with_internal_dns_and_tls_preserves_the_exact_private_route() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let f = fixture();
+    let pki = f.path.join("state/caddy/pki");
+    fs::create_dir_all(&pki).unwrap();
+    fs::set_permissions(f.path.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
+    let cert = pki.join("caddy-local-authority.crt");
+    fs::write(&cert, "synthetic public export").unwrap();
+    fs::set_permissions(&cert, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(
+        f.path.join(".hack/hack.config.json"),
+        r#"{"name":"orchard","dev_host":"orchard.hack"}"#,
+    )
+    .unwrap();
+    let file = f.path.join(".hack/docker-compose.yml");
+    let model = fs::read_to_string(&file).unwrap();
+    fs::write(
+        file,
+        model.replace("image: scratch", "image: scratch\n    networks: [hack-dev]"),
+    )
+    .unwrap();
+    let routed = |mut command: std::process::Command, dns: &str| {
+        command
+            .env("HACK_COREDNS_IP", dns)
+            .env("HACK_CADDY_IP", "192.0.2.3");
+        command
+    };
+    for verb in ["up", "down"] {
+        let out = routed(cmd(&f, verb), "192.0.2.2").output().unwrap();
+        assert!(out.status.success(), "{verb}: {:?}", decode(&out));
+    }
+    let store = f.path.join("state/compose-overrides");
+    let instance = fs::read_dir(&store)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("@base.yml");
+    let text = fs::read_to_string(&instance).unwrap();
+    assert!(text.contains("192.0.2.2") && text.contains("caddy-local-authority.crt"));
+    let stats = || {
+        [&instance, &cert].map(|file| {
+            let m = fs::metadata(file).unwrap();
+            (m.ino(), m.mode(), m.ctime(), m.ctime_nsec())
+        })
+    };
+    let before = stats();
+    for (dns, ok) in [("192.0.2.2", true), ("192.0.2.9", false)] {
+        let result = routed(preview(&f), dns)
+            .args(["config", "get", "runtime.engine", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{:?}", decode(&result));
+        if ok {
+            assert_eq!(decode(&result)["data"]["engine"], "compose");
+        } else {
+            assert_eq!(decode(&result)["error"]["code"], "E_COMPOSE_FAILED");
+        }
+        assert_eq!(stats(), before);
+    }
+}
+
+#[test]
+fn compose_selection_keeps_the_callers_autostart_registry() {
+    use std::os::unix::fs::PermissionsExt;
+    for pinned in [false, true] {
+        let f = marked();
+        if pinned {
+            let path = f.path.join(".hack/hack.config.json");
+            let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            cfg["runtime"] = json!({"engine":"compose"});
+            fs::write(path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        }
+        let dir = f.path.join("preview");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let list = dir.join("projects.json");
+        let original = br#"{"projects":[]}"#;
+        fs::write(&list, original).unwrap();
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = actions(&f);
+        let mismatch = preview(&f)
+            .args([
+                "down",
+                "--target",
+                "local",
+                "--expect-compose-project",
+                "other",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!mismatch.status.success());
+        assert_eq!(registered(&f)["projects"][0]["autostart"]["paused"], false);
+        assert_eq!(fs::read(&list).unwrap(), original);
+        assert_eq!(actions(&f), before);
+        for (verb, paused) in [("down", true), ("up", false)] {
+            let out = preview(&f).args([verb, "--json"]).output().unwrap();
+            assert!(out.status.success(), "{verb} {pinned}: {:?}", decode(&out));
+            assert_eq!(registered(&f)["projects"][0]["autostart"]["paused"], paused);
+            assert_eq!(fs::read(&list).unwrap(), original);
+            assert!(!dir.join("autostart-locks").exists());
+            assert!(!dir.join("activity.jsonl").exists());
+        }
+        assert!(!actions(&f).contains("replay"));
+    }
+}
+
+#[test]
+fn stopped_metadata_does_not_override_uncertain_inventory() {
+    use std::os::unix::fs::symlink;
+    let f = marked();
+    assert!(cmd(&f, "down").output().unwrap().status.success());
+    let runtime = f.path.join(".hack/.internal/compose.runtime.override.yml");
+    let environment = f.path.join(".hack/.internal/compose.env.override.yml");
+    let original = fs::read_to_string(&runtime).unwrap();
+    let inputs = fs::read_to_string(&environment).unwrap();
+    let before = actions(&f);
+    let refuse = || {
+        let out = inspect_preview(&f);
+        assert!(!out.status.success());
+        assert_eq!(decode(&out)["error"]["code"], "E_COMPOSE_FAILED");
+        assert_eq!(actions(&f), before);
+    };
+    fs::write(&runtime, original.replace("orchard", "another")).unwrap();
+    refuse();
+    fs::write(&runtime, &original).unwrap();
+    fs::write(&environment, format!("{inputs}volumes: {{other: {{}}}}\n")).unwrap();
+    refuse();
+    fs::write(
+        &environment,
+        "services:\n  web:\n    environment:\n      MODE: \"${MODE}\"\n",
+    )
+    .unwrap();
+    refuse();
+    fs::write(&environment, &inputs).unwrap();
+    let moved = f.path.join("other");
+    fs::rename(&runtime, &moved).unwrap();
+    symlink(&moved, &runtime).unwrap();
+    refuse();
+    fs::remove_file(&runtime).unwrap();
+    fs::rename(&moved, &runtime).unwrap();
+    f.script("docker", &format!(r#"
+if test "$1" = info; then
+    if test -f "$HOME/probed";then echo 'volumes: {{extra: {{}}}}' >> "$HOME/.hack/.internal/compose.env.override.yml";fi
+    touch "$HOME/probed"
+fi
+{}"#,super::DOCKER));
+    refuse();
+    assert_ne!(fs::read_to_string(&environment).unwrap(), inputs);
+    fs::write(&environment, &inputs).unwrap();
+    f.script(
+        "docker",
+        &format!(
+            r#"
+if test "$1" = info; then
+    if test -f "$HOME/queried";then echo swapped;exit;fi
+    touch "$HOME/queried"
+fi
+{}"#,
+            super::DOCKER
+        ),
+    );
+    refuse();
+    f.script(
+        "docker",
+        &format!(
+            r#"
+if test "$1" = volume && test "$4" = name=orchard_items;then echo orchard_items;exit;fi
+{}"#,
+            super::DOCKER
+        ),
+    );
+    let file = f.path.join(".hack/docker-compose.yml");
+    let model = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{model}volumes:\n  items: {{}}\n")).unwrap();
+    refuse();
+    f.script("docker", super::DOCKER);
+    assert_eq!(decode(&inspect_preview(&f))["data"]["engine"], "compose");
+}

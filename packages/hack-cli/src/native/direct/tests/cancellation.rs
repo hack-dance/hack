@@ -171,9 +171,14 @@ fn wait_for_a_provisional_stack_neither_creates_nor_follows_a_lock() {
         .unwrap();
     lock.lock().unwrap();
     assert!(check(false).is_err());
+    // A child forked by another test can hold this descriptor until exec.
+    // Keep a copy alive to verify that unlocking works before the last close.
+    let inherited = lock.try_clone().unwrap();
+    lock.unlock().unwrap();
     drop(lock);
     assert!(check(true).is_err());
     assert!(check(false).is_ok());
+    drop(inherited);
     let original = root.join("other");
     assert!(
         wait_for_launch(&candidate, &owner, Duration::ZERO, || {

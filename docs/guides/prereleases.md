@@ -54,6 +54,12 @@ its executables are not code signed. On Linux `hack-next` runs Compose by defaul
 `E_UNSUPPORTED_PLATFORM`. See
 [Linux: Compose-only prereleases](candidate-install.md#linux-the-compose-only-candidate).
 
+For a reinstall, match the installer tag to the version in the archive's
+`prerelease.json`. In the .41 Linux archives, the bundled README points to
+the previous installer. Use the [install guide](candidate-install.md) to
+choose the intended tag. The Linux builder now pins the README's download
+and manager examples to the archive version and keeps older recovery notes.
+
 ### Unsupported platforms and surfaces
 
 - Intel (x86_64) macOS. The installer refuses before it changes a channel.

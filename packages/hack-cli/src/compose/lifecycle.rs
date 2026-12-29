@@ -283,7 +283,6 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
     } else {
         None
     };
-    let mut activity = Lifecycle::compose(cmd)?;
     if let Some(expected) = cmd.value("expect-compose-project")
         && (cmd.value("target") != Some("local") || !target::valid(expected))
     {
@@ -294,7 +293,9 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
         if let Some(code) = interrupted_exit(signal) {
             return Some(Ok(code));
         }
-        let mut selection = match prepared? {
+        let prepared = prepared?;
+        let mut activity = Lifecycle::compose(cmd)?;
+        let mut selection = match prepared {
             Ok(selected) => selected,
             Err(error) => return Some(finish(activity, cmd, signal, None, Err(error))),
         };
@@ -336,7 +337,7 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
             .is_some_and(|e| e != project)
         {
             if starting || service.is_none() {
-                let _ = crate::project::registration::touch(
+                let _ = crate::project::registration::touch_compose(
                     &selection.project,
                     &selection.compose.settings,
                 );
@@ -419,7 +420,8 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
         }
         let mut hooks = Hooks::prepare(cmd, &selection, service, signal)?;
         if service.is_none() {
-            hooks.helpers = match crate::shared_host::Helpers::prepare(
+            hooks.helpers = match crate::shared_host::Helpers::prepare_in(
+                Some(activity.registry_home()?),
                 &selection.compose.settings,
                 &project,
                 !starting,
@@ -440,7 +442,7 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
                 return None;
             }
         }
-        let locks = locks::Locks::select(&selection, &project)?;
+        let locks = locks::Locks::select(&selection, &project, activity.registry_home()?)?;
         let registry = if starting {
             super::registry::Registry::prepare(
                 &selection,
@@ -511,7 +513,7 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
                 selection.environment.warn_permissions();
             }
             if starting || service.is_none() {
-                let _ = crate::project::registration::touch(
+                let _ = crate::project::registration::touch_compose(
                     &selection.project,
                     &selection.compose.settings,
                 );

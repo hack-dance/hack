@@ -153,6 +153,18 @@ pub(in crate::compose) struct Internal {
     file: Option<Generated>,
 }
 
+/// Inventory may validate existing public inputs, but must never inspect
+/// containers, refresh ingress or write trust material to make them match.
+pub(in crate::compose) fn recorded_internal(selection: &Selection) -> Option<String> {
+    let sources = Sources::read(selection)?;
+    let pair = if sources.lookup && sources.addresses.is_some() {
+        Some(Addresses::recorded()?)
+    } else {
+        None
+    };
+    render::document(selection, &sources.resolved(pair))?
+}
+
 impl Internal {
     pub(super) fn prepare(selection: &Selection) -> Option<Self> {
         let sources = Sources::read(selection)?;

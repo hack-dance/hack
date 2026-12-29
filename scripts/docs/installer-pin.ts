@@ -1,3 +1,5 @@
+import { candidateVersion } from "../installer/integrity";
+
 const installerDownload =
   /(releases\/download\/)([^/\s]+)(\/(?:hack-next-install\.sh|hack-next-manager-darwin-arm64|INSTALLER-SHA256SUMS))(?=$|[\s"'`\\?#<)&])/g;
 const installerVersion = /^(V|hack_version)=(5\.0\.0-next\.\d+)\b/gm;
@@ -46,4 +48,13 @@ export function assertPinnedInstallers(options: {
       );
     }
   }
+}
+
+// A release is built before the site can link to its new tag. Pin only
+// the copy shipped inside the Linux archive to the version being built.
+if (import.meta.main) {
+  const version = Bun.argv[2];
+  candidateVersion(version);
+  const text = await Bun.stdin.text();
+  process.stdout.write(pinInstallerExamples({ text, tag: `v${version}` }));
 }

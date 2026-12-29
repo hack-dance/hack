@@ -6,6 +6,8 @@ mod cache;
 use cache::Cache;
 mod environment;
 pub(crate) use environment::AtRest;
+pub(super) use environment::reference_input;
+pub(super) use internal::recorded_internal;
 mod exclude;
 mod generated;
 mod internal;

@@ -65,6 +65,30 @@ Compose. An empty inventory requires the same daemon before and after the
 read. Ambiguous ownership, a changed daemon or conflicting stores stop the
 request. An authored Native owner uses the selected executable and home,
 and a detached owner repeats selection before accepting work.
+
+After `hack down`, a Compose project can have no containers, named volumes
+or saved launch. Automatic selection keeps it on Compose when Hack can
+reproduce the retained runtime metadata for this checkout and branch.
+The selector checks generated environment references, branch labels and
+internal routing inputs before and after checking Docker. It does not
+start a VM, fetch secrets or refresh DNS to make this decision. A file
+name alone is insufficient. A changed daemon, an unrecognized override,
+an unlabelled volume with a conflicting name or an ambiguous owner stops
+automatic selection. A branch checks the main copy's retained metadata
+under its own project name. If services, routes, host names or certificate
+mounts changed after a stop and Hack cannot reproduce the old inputs,
+it leaves both stores alone and asks for an explicit engine.
+
+When the preview chooses Compose for `up`, `down` or `restart`, it uses
+the caller's Compose registry for the always-on setting, locks and shared
+helpers. The Native preview registry stays separate. Check existing
+always-on entries in both homes after an upgrade. An older preview may
+have written an entry in the other home. Hack does not copy or remove
+those entries. If an older preview cannot select a **known Compose**
+checkout after a stop, run `HACK_RUNTIME_BACKEND=compose hack up` there.
+Check the engine and data location before using this override. Never use
+it to resolve a conflict between two stores.
+
 An automatic Native selection stays with that project type for the whole
 command. A named project must still have its original registration ID after
 the inventory check. A later activity timestamp can safely change.

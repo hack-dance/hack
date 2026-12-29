@@ -267,7 +267,7 @@ impl Selection {
             if matches!(cmd.path.as_str(), "up" | "restart")
                 || (cmd.path == "down" && cmd.value("service").is_none())
             {
-                let _ = crate::project::registration::touch(&project, &compose.settings);
+                let _ = crate::project::registration::touch_compose(&project, &compose.settings);
             }
             instance.notice();
             return Some(Err(message));
@@ -424,6 +424,20 @@ impl Selection {
 
     /// A transport-only reader passes a resolved project name, even for
     /// an unpinned base. A dynamic name needs the full interpolation probe.
+    /// A branch may share environment references with the default copy.
+    /// Never use the branch's project name to validate that copy.
+    pub(super) fn main_project(&self) -> Option<String> {
+        if requires_name_probe(&self.compose.name, None, &self.globals) {
+            return None;
+        }
+        project_name(
+            literal(&self.compose.name, yaml_name(&self.yaml), None),
+            None,
+            None,
+        )
+        .ok()
+    }
+
     pub fn log_project(&self) -> Option<String> {
         let branch = self.instance.branch.as_deref();
         if let Some(saved) = &self.launch.selected {

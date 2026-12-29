@@ -36,7 +36,7 @@ finding names its fix. The steps below are the fixes most projects need.
 
 ## 2. Create the project's machine settings
 
-Run `native setup` in this project in a terminal to grant its folder, including ignored files. If the project has no machine settings yet, setup offers to create the root-bound grant.
+Run `native setup` in this project in a terminal to grant its folder, including ignored files. If the project has no machine settings yet, setup offers to create the root-bound grant. After .41, the first `hack up` in a terminal makes the same offer for a project that can use a Direct VM.
 
 Each opt-in is one field in one file per project and machine. Nothing in it is
 committed, and it holds no secret values.

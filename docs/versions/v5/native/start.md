@@ -91,7 +91,8 @@ before running the pool preflight.
 
 On Apple Silicon, the .41 candidate
 can start a new, eligible Compose project without preparing the shared pool.
-Grant source access first. A writable share lets services change files in
+Grant source access first, or answer the question that the first `hack up` asks
+in a terminal after .41. A writable share lets services change files in
 your checkout, including ignored files. Review the [sharing settings](setup.md#https-routes-and-source-sharing)
 and [Direct VM limits](limits.md#direct-vm-projects) before you start.
 An existing project keeps the runtime that owns its data.

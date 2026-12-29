@@ -1791,6 +1791,14 @@ On an older release without that hint, run its native executor with
 `--candidate-root <original-native-home> runtime down --json`. Preserve the home for
 its retained data, then prepare a fresh home for the new build.
 
+After `down` leaves the shared pool idle, a background worker waits 15 seconds
+before releasing guest memory. Once the guest confirms the release, the worker
+waits another 15 minutes. A new start cancels the timer. A paused project
+still counts as live. Before stopping the VM, Hack checks for users again
+and runs the usual storage trim if enough space was freed. The next `up`
+restarts the pool with its retained disks. This is best effort. If the worker
+exits or cannot confirm the pool is idle, you can still stop it manually.
+
 A failed `up` can leave the native VM pool running, and the failure message says how to
 stop it: once no other native project uses the pool, run `runtime down --json` on the
 native home. `runtime status --json` shows whether it runs. Its `graph_runs` field counts

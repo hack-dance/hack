@@ -20,6 +20,12 @@ Several projects can share a pool. For a project with a Compose file,
 `up` can restart an idle pool to add an approved project folder. A native-format
 start keeps the folders of an existing VM. See [project shares](limits.md#other-limits).
 
+On the development branch, after the last project goes down, Hack releases
+guest memory after 15 seconds. If the pool stays idle for another 15 minutes,
+Hack stops the VM and keeps its data. A new `up` cancels the wait. Paused
+projects still use the pool. The next `up` after a stop restarts the VM and
+Docker Engine.
+
 Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 `hack down`, `hack logs`), and your env and secrets work on both backends.
 Project file format (native-format `.hack/hack.config.json` with

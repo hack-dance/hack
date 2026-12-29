@@ -182,12 +182,12 @@
 \* nunconfirmed - a `hack down` ended with an unconfirmed stop and the run left.
 \* forcedOwner  - a forced stop left a native owner running.
 \* PR #1378: after `hack down` transitions a running pool to idle, a detached host
-\* worker waits 15 s and then reclaims guest memory (`sync`, `drop_caches=1`,
+\* worker waits 15 s and then reclaims guest memory (`sync`, `drop_caches=3`,
 \* `compact_memory=1`). Dispatch and guest completion are separate steps so the
 \* model covers a worker timeout or crash while kernel-blocked reclaim is still
 \* active in the guest.
-\* reclaim         - "none", "scheduled" (timer armed before dispatch), or
-\*                   "dispatched" (durable boot-bound fence written before RPC).
+\* reclaim         - "none", "scheduled" (timer armed before dispatch),
+\*                   "dispatched" (boot-bound RPC fence), or "waiting" (idle stop).
 \* reclaimBoot     - the pool boot the reclaim was scheduled/dispatched for.
 \* reclaimInFlight - TRUE between host dispatch and guest kernel completion.
 \* reclaimedLive   - a delayed reclaim ran over a live run or on a different boot.
@@ -249,7 +249,7 @@ TypeOK ==
     /\ port \in {"free", "timewait", "listener"} /\ overListener \in BOOLEAN
     /\ restart \in {"none", "checked"} /\ stoppedLive \in BOOLEAN
     /\ downOverLive \in BOOLEAN
-    /\ reclaim \in {"none", "scheduled", "dispatched"}
+    /\ reclaim \in {"none", "scheduled", "dispatched", "waiting"}
     /\ reclaimBoot \in 0..MaxBoot
     /\ reclaimInFlight \in BOOLEAN /\ reclaimedLive \in BOOLEAN
     /\ nrun \in {"none", "preparing", "ready", "removed"} /\ nrunBoot \in 0..MaxBoot
@@ -425,7 +425,7 @@ StartBegin ==
        \/ run = "retained" /\ ~pub
     /\ ~fin /\ https = "none" /\ pool /= "crashed"
     /\ starting' = TRUE
-    /\ IF StartCancelsReclaim /\ reclaim = "scheduled"
+    /\ IF StartCancelsReclaim /\ reclaim \in {"scheduled", "waiting"}
          THEN reclaim' = "none" /\ reclaimBoot' = 0
          ELSE UNCHANGED <<reclaim, reclaimBoot>>
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
@@ -561,14 +561,26 @@ ReclaimEffectFinish ==
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
                    restart, stoppedLive, downOverLive, reclaim, reclaimBoot, N, S>>
+\* The host arms the stop under the reclaim lease, or finishes without a
+\* timer (failure, worker exit or intervening admission). StartBegin represents
+\* a successful start hold under that lease. It can cancel before any receipt.
 ReclaimAck ==
     /\ reclaim = "dispatched" /\ ~reclaimInFlight /\ pool = "running" /\ reclaimBoot = boot
-    /\ reclaim' = "none" /\ reclaimBoot' = 0
+    /\ \/ reclaim' = "none" /\ reclaimBoot' = 0
+       \/ ~starting /\ reclaim' = "waiting" /\ UNCHANGED reclaimBoot
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
                    restart, stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N, S>>
+\* No lease during the delay. The final recheck and stop hold one lease.
+IdleStop ==
+    /\ reclaim = "waiting" /\ pool = "running" /\ Idle /\ reclaimBoot = boot
+    /\ pool' = "stopped" /\ reclaim' = "none" /\ reclaimBoot' = 0
+    /\ stoppedLive' = (stoppedLive \/ AnyLive \/ starting \/ reclaimBoot /= boot)
+    /\ UNCHANGED <<boot, run, runBoot, owner, pub, faults, recovering,
+                   https, httpsBoot, fin, finBoot, port, overListener,
+                   restart, downOverLive, reclaimInFlight, reclaimedLive, N, S>>
 ReclaimCancel ==
-    /\ reclaim = "scheduled" /\ (~Idle \/ pool /= "running" \/ reclaimBoot /= boot)
+    /\ reclaim \in {"scheduled", "waiting"} /\ (~Idle \/ pool /= "running" \/ reclaimBoot /= boot)
     /\ reclaim' = "none" /\ reclaimBoot' = 0
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
@@ -580,7 +592,7 @@ ReclaimClearEnded ==
                    https, httpsBoot, fin, finBoot, port, overListener,
                    restart, stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N, S>>
 Reclaim == ReclaimSchedule \/ ReclaimDispatch \/ ReclaimEffectFinish
-           \/ ReclaimAck \/ ReclaimCancel \/ ReclaimClearEnded
+           \/ ReclaimAck \/ IdleStop \/ ReclaimCancel \/ ReclaimClearEnded
 
 \* --- The native-authored project (TwoProjects, HACK-2715) ------------------
 NU == <<pool, boot, run, runBoot, owner, pub, faults, recovering>>

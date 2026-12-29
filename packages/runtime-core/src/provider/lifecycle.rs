@@ -3634,11 +3634,22 @@ pub fn down(candidate: &Candidate, on_live: LiveRuns) -> Result<RuntimeStatus, C
 /// stopped. The second check is a second guard, should a receipt ever turn live
 /// without the lease; it costs one read of the receipts.
 pub(super) fn stop_idle_pool(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
+    stop_idle_pool_if(candidate, || Ok(()))
+}
+
+/// Recheck the caller's authority under the same lease as both idle checks, trim and stop.
+fn stop_idle_pool_if(
+    candidate: &Candidate,
+    check: impl Fn() -> Result<(), CandidateError>,
+) -> Result<RuntimeStatus, CandidateError> {
     crate::timings::measure(crate::timings::Step::VmStop, None, |_| {
         // `require_idle` refuses any live run itself, at both of its checks.
         down_observed(
             candidate,
-            Some(&|| pool_users::require_idle(&candidate.state_root)),
+            Some(&|| {
+                check()?;
+                pool_users::require_idle(&candidate.state_root)
+            }),
             LiveRuns::Interrupt,
         )
     })

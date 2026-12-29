@@ -1919,7 +1919,13 @@ opt-in experiment:
 - **Post-down idle reclaim (default ON)**: when a cleanup connection transitions
   the pool from live runs to idle, `memory_return` schedules a 15-second
   debounced `drop_caches=3` + `compact=1` release, cancelled by any new work
-  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`).
+  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`). After the guest
+  confirms release, the same worker waits 15 minutes without either lock.
+  It keeps an open handle to `idle-stop.pending`. A start unlinks the file,
+  so even a new timer on the same boot cannot revive the old one. Under the
+  stop lease, `stop_idle_pool_if` rechecks the handle, boot, reclaim fence and
+  pool users before the usual trim and shutdown. Sleeping projects count as
+  live. A worker that exits leaves no timer another process can replay.
 - **Quiescent cold-phase release (default ON)**: immediately after a cold image
   import (`image_load.rs` / `image_ensure.rs`) or a non-reused BuildKit build
   (`image_build.rs`, when not canceled) drops its image/build fence,

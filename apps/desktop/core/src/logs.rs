@@ -26,6 +26,37 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 pub const FOLLOW_TAIL: u32 = 500;
 pub const STOPPED_TAIL: u32 = 200;
 
+/// Copy the drawer's Compose selection even in a shell that defaults to Native.
+/// A saved inventory row has no runtime target. Native has its own log instructions.
+#[must_use]
+pub fn compose_command(
+    target: &crate::viewmodel::RuntimeTarget,
+    branch: Option<&str>,
+    service: Option<&str>,
+) -> Option<String> {
+    use crate::doctor::shell_quote;
+    if target.native {
+        return None;
+    }
+    let mut cmd = format!(
+        "HACK_RUNTIME_BACKEND=compose hack logs --path {}",
+        shell_quote(&target.root)
+    );
+    if let Some(branch) = branch {
+        cmd.push_str(" --branch ");
+        cmd.push_str(&shell_quote(crate::source::validate_branch(branch).ok()?));
+    }
+    if let Some(name) = &target.compose_project {
+        cmd.push_str(" --expect-compose-project ");
+        cmd.push_str(&shell_quote(name));
+    }
+    if let Some(service) = service {
+        cmd.push(' ');
+        cmd.push_str(&shell_quote(service));
+    }
+    Some(cmd)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
     pub seq: u64,
@@ -686,6 +717,27 @@ mod tests {
     use super::fixtures::{LogsFixture, model};
     use super::*;
     use crate::models::LogEntry;
+
+    #[test]
+    fn copied_logs_pin_the_compose_target_and_never_redirect_native() {
+        let mut target = crate::viewmodel::RuntimeTarget {
+            root: "/work/dev's copy".into(),
+            native: false,
+            compose_project: Some("web-qa".into()),
+        };
+        assert_eq!(
+            compose_command(&target, Some("qa"), Some("web")).unwrap(),
+            r"HACK_RUNTIME_BACKEND=compose hack logs --path '/work/dev'\''s copy' --branch 'qa' --expect-compose-project 'web-qa' 'web'"
+        );
+        assert!(compose_command(&target, Some("--bad"), None).is_none());
+        target.compose_project = None;
+        assert_eq!(
+            compose_command(&target, None, None).unwrap(),
+            r"HACK_RUNTIME_BACKEND=compose hack logs --path '/work/dev'\''s copy'"
+        );
+        target.native = true;
+        assert!(compose_command(&target, None, None).is_none());
+    }
 
     fn line(msg: &str) -> LogEvent {
         LogEvent {

@@ -141,7 +141,7 @@ impl HackApp {
             ComposeView::Ready(items) => items,
         };
         panel = panel.child(caption("Compose snapshot", ui)).child(hint(
-            "Read only. These projects don’t count toward the preview total.".into(),
+            "Read only. For logs, run HACK_RUNTIME_BACKEND=compose hack logs in the project folder.".into(),
         ));
         if !inventory.runtime_ok {
             panel = panel.child(hint(

@@ -136,10 +136,19 @@ command uses, compare `"$preview" daemon status --json` with
 `HACK_RUNTIME_BACKEND=compose "$preview" daemon status --json`. Check
 `socket_path` in each result.
 
-In builds after `5.0.0-next.41`, **Check Compose** appears when a
-compatible preview daemon returns an empty list. It reads the Compose list
-once and shows a read-only snapshot. It does not switch engines or move
-projects. On `5.0.0-next.41`, use the commands above.
+In builds after `5.0.0-next.41`, **Check Compose** appears when a matching
+preview daemon returns an empty list, only Native or missing projects,
+or Desktop recovers saved names after the daemon declines the inventory.
+It reads the Compose list once. The snapshot has no live log targets and
+does not switch engines or move projects. On `5.0.0-next.41`, use the
+commands above.
+
+For a project in the snapshot, run `HACK_RUNTIME_BACKEND=compose hack logs`
+in its checkout. Add `--branch <name>` for a branch instance. For a live
+Compose project, **Copy command** in the Logs tab selects Compose and
+keeps the selected checkout, branch and service. For Native, run
+`HACK_RUNTIME_BACKEND=native hack logs <service> --no-follow --tail 200`
+in that project's folder.
 
 Your choice is saved in the app's settings file
 (`~/Library/Application Support/dance.hack.desktop/settings.json` on macOS,

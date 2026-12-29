@@ -184,29 +184,11 @@ impl HackApp {
         {
             return None;
         }
-        let (root, native) = self.selected_root()?;
-        if native {
-            return None;
-        }
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let mut cmd = format!("hack logs --path {}", quote(&root.to_string_lossy()));
-        if let Some(branch) = self.model.selected_key().and_then(|k| k.branch) {
-            cmd.push_str(" --branch ");
-            cmd.push_str(&quote(&branch));
-        }
-        if let Some(name) = self
-            .model
-            .selected_runtime_target()
-            .and_then(|target| target.compose_project)
-        {
-            cmd.push_str(" --expect-compose-project ");
-            cmd.push_str(&quote(&name));
-        }
-        if let Some(svc) = &self.logs.model.service {
-            cmd.push(' ');
-            cmd.push_str(&quote(svc));
-        }
-        Some(cmd)
+        hack_desktop_core::logs::compose_command(
+            &self.model.selected_runtime_target()?,
+            self.model.selected_key()?.branch.as_deref(),
+            self.logs.model.service.as_deref(),
+        )
     }
 
     fn refresh_log_rows(&mut self) {

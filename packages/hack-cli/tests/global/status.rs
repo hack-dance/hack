@@ -279,6 +279,36 @@ fn a_network_deadline_does_not_claim_both_networks_are_absent() {
 }
 
 #[test]
+fn missing_docker_refuses_classic_status_without_starting_or_replaying() {
+    let f = installed();
+    fs::rename(f.path.join("docker"), f.path.join("hidden")).unwrap();
+    for engine in ["native", "compose"] {
+        for json in [false, true] {
+            let mut cmd = command(&f, &f.binary, "healthy");
+            cmd.env("HACK_RUNTIME_BACKEND", engine);
+            if json {
+                cmd.arg("--json");
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let message = if json {
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(report["error"]["code"], "E_DOCKER_UNAVAILABLE");
+                assert!(report.get("summary").is_none());
+                report["error"]["message"].as_str().unwrap().to_owned()
+            } else {
+                String::from_utf8(out.stderr).unwrap()
+            };
+            assert!(message.contains("Docker is not on PATH"), "{message}");
+            assert_eq!(message.contains("hack ps"), engine == "native");
+            assert!(!message.contains("global install"));
+        }
+    }
+    assert!(!f.path.join("replayed").exists());
+    assert!(!f.path.join("status.calls").exists());
+}
+
+#[test]
 fn missing_stack_paths_report_uninstalled_without_spawning_in_missing_directories() {
     for missing_file in [false, true] {
         for dir in ["caddy", "logging"] {
@@ -354,6 +384,34 @@ fn empty_native_home_reports_the_shared_stack_selection_in_both_formats() {
     assert!(!f.path.join("replayed").exists());
     assert!(!f.path.join("global/caddy").exists());
     assert!(!f.path.join("global/logging").exists());
+}
+
+#[test]
+fn observe_does_not_treat_invalid_stack_paths_as_missing_installations() {
+    for case in ["directory-link", "not-directory", "file-link"] {
+        let f = observe_fixture();
+        let dir = f.path.join("global/caddy");
+        fs::rename(&dir, f.path.join("elsewhere")).unwrap();
+        let absent = f.path.join("absent");
+        match case {
+            "directory-link" => symlink(absent, &dir).unwrap(),
+            "not-directory" => fs::write(&dir, "").unwrap(),
+            _ => {
+                fs::create_dir(&dir).unwrap();
+                symlink(absent, dir.join("docker-compose.yml")).unwrap();
+            }
+        }
+        let data = observe(&f, &f.binary, "valid");
+        for key in ["caddy", "proxy_network"] {
+            assert_eq!(data[key]["ok"], "unknown", "{case}: {data}");
+            let message = data[key]["error"].as_str().unwrap();
+            assert!(message.starts_with("Could not read"));
+            assert!(!message.contains("global install"));
+        }
+        let calls = fs::read_to_string(f.path.join("status.calls")).unwrap();
+        assert!(!calls.contains("/caddy/docker-compose.yml"));
+        assert_eq!(data["logging"]["ok"], true);
+    }
 }
 
 #[test]

@@ -216,6 +216,7 @@ import {
 import { diagnoseProxyPortConflict } from "../lib/proxy-port-listeners.ts";
 import { ensurePublicTrustFileReadable } from "../lib/public-trust-file-mode.ts";
 import { stopRemoteCaddyRoutesStack } from "../lib/remote-caddy-routes.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import {
   detectDockerBackend,
   formatDockerConnectionGuidance,
@@ -302,6 +303,7 @@ import {
   observeComposeStack,
   observeNetworks,
   observeProxyNetwork,
+  stackProblem,
 } from "./global-status-observe-host.ts";
 
 /** Regex to split strings on whitespace. */
@@ -3689,6 +3691,18 @@ async function globalStatusObserve(): Promise<number> {
   return 0;
 }
 
+function requireStatusDocker(): void {
+  if (findExecutableInPath("docker") === null) {
+    throw new HackCliError({
+      code: "E_DOCKER_UNAVAILABLE",
+      message:
+        activeRuntimeEngine().engine === "native"
+          ? "Docker is not on PATH. Global status checks the shared Compose stack. For the selected Native project, run hack ps in its folder."
+          : "Docker is not on PATH. Make the Docker CLI available and retry hack global status.",
+    });
+  }
+}
+
 async function globalStatus(opts: { readonly json: boolean }): Promise<number> {
   const slimExit = failIfSlimMode({
     feature: "hack global status",
@@ -3697,22 +3711,33 @@ async function globalStatus(opts: { readonly json: boolean }): Promise<number> {
     return slimExit;
   }
 
+  requireStatusDocker();
   await ensureDockerRunning();
   const paths = getGlobalPaths();
   const loggingSetting = await resolveGlobalLogging({
     loggingCompose: paths.loggingCompose,
   });
 
+  const caddyProblem = await stackProblem(paths.caddyCompose);
+  const proxy = () =>
+    caddyProblem
+      ? null
+      : inspectProxyNetwork({ composeFile: paths.caddyCompose });
+  const readCaddy = () => readComposeStatus(paths.caddyCompose, caddyProblem);
+  const readLogging = async () =>
+    await readComposeStatus(
+      paths.loggingCompose,
+      await stackProblem(paths.loggingCompose)
+    );
+
   if (opts.json) {
     const [caddy, logging, networks, gateway, proxyIssues, hostDns] =
       await Promise.all([
-        readComposeStatus(paths.caddyCompose),
-        loggingSetting.enabled
-          ? readComposeStatus(paths.loggingCompose)
-          : loggingOffStatus(),
+        readCaddy(),
+        loggingSetting.enabled ? readLogging() : loggingOffStatus(),
         readNetworksStatus([DEFAULT_INGRESS_NETWORK, DEFAULT_LOGGING_NETWORK]),
         collectGatewayStatus(),
-        inspectProxyNetwork({ composeFile: paths.caddyCompose }),
+        proxy(),
         readLinuxHostDnsStatus(),
       ]);
     const proxyNetwork = proxyNetworkStatusPayload(proxyIssues);
@@ -3744,10 +3769,8 @@ async function globalStatus(opts: { readonly json: boolean }): Promise<number> {
   }
 
   await display.section("Caddy");
-  await renderComposeStatusTable(paths.caddyCompose);
-  const proxyIssues = await inspectProxyNetwork({
-    composeFile: paths.caddyCompose,
-  });
+  await renderComposeStatusTable(await readCaddy());
+  const proxyIssues = await proxy();
   if (proxyIssues && proxyIssues.length > 0) {
     await display.panel({
       title: "Proxy network",
@@ -3761,7 +3784,7 @@ async function globalStatus(opts: { readonly json: boolean }): Promise<number> {
 
   await display.section("Logging");
   if (loggingSetting.enabled) {
-    await renderComposeStatusTable(paths.loggingCompose);
+    await renderComposeStatusTable(await readLogging());
   } else {
     const off = await loggingOffStatus();
     process.stdout.write(
@@ -3950,17 +3973,21 @@ type GatewayTokenPayload = {
 };
 
 async function readComposeStatus(
-  composeFile: string
+  composeFile: string,
+  problem: { readonly error: string } | null
 ): Promise<ComposeStatusGroup> {
+  if (problem) {
+    return { ok: false, error: problem.error, services: [] };
+  }
   const res = await exec(
     ["docker", "compose", "-f", composeFile, "ps", "--format", "json"],
     {
       cwd: dirname(composeFile),
       stdin: "ignore",
     }
-  );
+  ).catch(() => null);
 
-  if (res.exitCode !== 0) {
+  if (!res || res.exitCode !== 0) {
     return {
       ok: false,
       error: `Failed to read status for ${composeFile}`,
@@ -4465,27 +4492,18 @@ function isLoopbackAddress(bind: string): boolean {
   return normalized.startsWith("127.");
 }
 
-async function renderComposeStatusTable(composeFile: string): Promise<void> {
-  const res = await exec(
-    ["docker", "compose", "-f", composeFile, "ps", "--format", "json"],
-    {
-      cwd: dirname(composeFile),
-      stdin: "ignore",
-    }
-  );
-
-  if (res.exitCode !== 0) {
-    // Not a "log", but do show something actionable.
-    process.stdout.write(`Failed to read status for ${composeFile}\n`);
+async function renderComposeStatusTable(
+  group: ComposeStatusGroup
+): Promise<void> {
+  if (group.error) {
+    process.stdout.write(`${group.error}\n`);
     return;
   }
-
-  const entries = parseJsonLines(res.stdout);
-  const rows = entries.map((e) => [
-    getString(e, "Service") ?? "",
-    getString(e, "Name") ?? "",
-    getString(e, "Status") ?? "",
-    getString(e, "Ports") ?? "",
+  const rows = group.services.map(({ service, name, status, ports }) => [
+    service,
+    name,
+    status,
+    ports,
   ]);
 
   await display.table({

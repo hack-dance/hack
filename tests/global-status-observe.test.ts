@@ -340,6 +340,32 @@ function fakeExec(
   }) as typeof shell.exec);
 }
 
+test("invalid stack paths leave both the service and proxy observations unknown", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-stack-"));
+  const exec = fakeExec(() => ({ exitCode: 0, stdout: "" }));
+  try {
+    await fsPromises.symlink(join(root, "absent"), join(root, "broken"));
+    await writeFile(join(root, "regular"), "");
+    await mkdir(join(root, "stack"));
+    await fsPromises.symlink(
+      join(root, "absent"),
+      join(root, "stack", "docker-compose.yml")
+    );
+    for (const dir of ["broken", "regular", "stack"]) {
+      const composeFile = join(root, dir, "docker-compose.yml");
+      for (const read of [observeComposeStack, observeProxyNetwork]) {
+        const result = await read({ composeFile });
+        expect(result.ok).toBe("unknown");
+        expect(result.error).toBe(`Could not read ${composeFile}`);
+      }
+    }
+    expect(exec).not.toHaveBeenCalled();
+  } finally {
+    exec.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("compose stack adapter: missing file is no; unreadable file, failed or timed-out read are unknown; a read decides", async () => {
   const dir = await mkdtemp(join(tmpdir(), "hack-observe-compose-"));
   try {

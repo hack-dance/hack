@@ -4,13 +4,15 @@
  * times out or cannot be parsed is `"unknown"`, never `false` or missing.
  * Docker reads are bounded and read-only; nothing is started.
  */
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   type ProxyContainerState,
   parseProxyContainerInspect,
 } from "../lib/global-proxy-network.ts";
 import { getString, isRecord } from "../lib/guards.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { exec } from "../lib/shell.ts";
 import {
   inspectProxyNetwork,
@@ -68,19 +70,38 @@ function tryParse(text: string): unknown {
   }
 }
 
-/** A file's text, or whether it is confirmed missing or could not be read. */
-export async function readFileOutcome(
-  path: string
-): Promise<{ readonly text: string } | "missing" | "unknown"> {
-  try {
-    return { text: await readFile(path, "utf8") };
-  } catch (error: unknown) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error
-        ? (error as { readonly code?: unknown }).code
-        : undefined;
-    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unknown";
+/** Check the working directory too. A broken link or unreadable file is
+ * uncertain, not evidence that the user needs to install a new stack. */
+export async function stackProblem(composeFile: string): Promise<{
+  readonly ok: false | "unknown";
+  readonly error: string;
+} | null> {
+  const unknown = {
+    ok: "unknown",
+    error: `Could not read ${composeFile}`,
+  } as const;
+  for (const path of [dirname(composeFile), composeFile]) {
+    const entry = await lstat(path).catch((error: unknown) =>
+      isRecord(error) && error.code === "ENOENT" ? null : undefined
+    );
+    if (entry === null) {
+      const hint =
+        activeRuntimeEngine().engine === "native"
+          ? "Native selected. To inspect the shared stack, repeat this check with HACK_RUNTIME_BACKEND=compose"
+          : "run: hack global install";
+      return { ok: false, error: `Missing ${composeFile} (${hint})` };
+    }
+    const target = entry?.isSymbolicLink()
+      ? await stat(path).catch(() => undefined)
+      : entry;
+    if (!(path === composeFile ? target?.isFile() : target?.isDirectory())) {
+      return unknown;
+    }
   }
+  return await access(composeFile, constants.R_OK).then(
+    () => null,
+    () => unknown
+  );
 }
 
 export type ComposeObservation = {
@@ -104,20 +125,9 @@ export type ComposeObservation = {
 export async function observeComposeStack(opts: {
   readonly composeFile: string;
 }): Promise<ComposeObservation> {
-  const file = await readFileOutcome(opts.composeFile);
-  if (file === "missing") {
-    return {
-      ok: false,
-      error: `Missing ${opts.composeFile} (run: hack global install)`,
-      services: [],
-    };
-  }
-  if (file === "unknown") {
-    return {
-      ok: "unknown",
-      error: `Could not read ${opts.composeFile}`,
-      services: [],
-    };
+  const problem = await stackProblem(opts.composeFile);
+  if (problem) {
+    return { ...problem, services: [] };
   }
   const res = await exec(
     ["docker", "compose", "-f", opts.composeFile, "ps", "--format", "json"],
@@ -229,22 +239,9 @@ export type ProxyObservation = {
 export async function observeProxyNetwork(opts: {
   readonly composeFile: string;
 }): Promise<ProxyObservation> {
-  const file = await readFileOutcome(opts.composeFile);
-  if (file === "missing") {
-    return {
-      ok: false,
-      readable: false,
-      issues: [],
-      error: `Missing ${opts.composeFile} (run: hack global install)`,
-    };
-  }
-  if (file === "unknown") {
-    return {
-      ok: "unknown",
-      readable: false,
-      issues: [],
-      error: `Could not read ${opts.composeFile}`,
-    };
+  const problem = await stackProblem(opts.composeFile);
+  if (problem) {
+    return { ...problem, readable: false, issues: [] };
   }
   const payload = proxyNetworkStatusPayload(
     await inspectProxyNetwork({

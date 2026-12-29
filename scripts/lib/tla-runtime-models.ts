@@ -9364,7 +9364,7 @@ const contracts: readonly ModelContract[] = [
       // worker's idle recheck cannot see it; the start's first step cancels a
       // scheduled reclaim. Without that cancel the reclaim is dispatched under
       // the start.
-      { name: "delayed-reclaim", negative: false, states: 1222 },
+      { name: "delayed-reclaim", negative: false, states: 922 },
       {
         name: "delayed-reclaim-no-stop-cancel",
         negative: true,

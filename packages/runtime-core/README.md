@@ -1919,7 +1919,9 @@ opt-in experiment:
 - **Post-down idle reclaim (default ON)**: when a cleanup connection transitions
   the pool from live runs to idle, `memory_return` schedules a 15-second
   debounced `drop_caches=3` + `compact=1` release, cancelled by any new work
-  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`). After the guest
+  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`). The worker
+  reserves a stop handle before dispatch so even a start during the guest
+  call can cancel the stop while preserving the reclaim fence. After the guest
   confirms release, the same worker waits 15 minutes without either lock.
   It keeps an open handle to `idle-stop.pending`. A start unlinks the file,
   so even a new timer on the same boot cannot revive the old one. Under the

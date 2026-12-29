@@ -202,7 +202,8 @@
 \* seconds after its frontend began. With StartPhase a start first runs in its frontend
 \* (`StartBegin`, receipt not yet written) and then writes its receipt (`Start`).
 \* starting        - a start is in its frontend, its receipt not yet written.
-\* reclaimSawStart - a start was already in its frontend when the reclaim was scheduled.
+\* reclaimSawStart - at schedule, an existing frontend; after dispatch, a start
+\* that unlinked the stop handle while the reclaim RPC held the lease.
 \*   StartPhase          - model the frontend before the receipt (FALSE in every older
 \*                         control: the start is one step, as before).
 \*   StartCancelsReclaim - the start's first step cancels a scheduled reclaim under the
@@ -428,10 +429,10 @@ StartBegin ==
     /\ IF StartCancelsReclaim /\ reclaim \in {"scheduled", "waiting"}
          THEN reclaim' = "none" /\ reclaimBoot' = 0
          ELSE UNCHANGED <<reclaim, reclaimBoot>>
+    /\ reclaimSawStart' = (reclaimSawStart \/ (StartCancelsReclaim /\ reclaim = "dispatched"))
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener, restart,
-                   stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N,
-                   reclaimSawStart>>
+                   stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N>>
 \* The start writes its receipt (one step without StartPhase, as before).
 Start == StartRun /\ (StartPhase => starting) /\ starting' = FALSE
          /\ UNCHANGED reclaimSawStart
@@ -549,11 +550,12 @@ ReclaimDispatch ==
     \* has written its receipt (or ended) by the time the debounce runs out.
     /\ ~(starting /\ reclaimSawStart)
     /\ reclaim' = "dispatched" /\ reclaimInFlight' = TRUE
+    /\ reclaimSawStart' = FALSE
     \* HACK-3457: a start in its frontend counts as live here.
     /\ reclaimedLive' = (reclaimedLive \/ AnyLive \/ starting \/ reclaimBoot /= boot)
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
-                   restart, stoppedLive, downOverLive, reclaimBoot, N, S>>
+                   restart, stoppedLive, downOverLive, reclaimBoot, N, starting>>
 ReclaimEffectFinish ==
     /\ reclaimInFlight
     /\ reclaimInFlight' = FALSE
@@ -562,12 +564,12 @@ ReclaimEffectFinish ==
                    https, httpsBoot, fin, finBoot, port, overListener,
                    restart, stoppedLive, downOverLive, reclaim, reclaimBoot, N, S>>
 \* The host arms the stop under the reclaim lease, or finishes without a
-\* timer (failure, worker exit or intervening admission). StartBegin represents
-\* a successful start hold under that lease. It can cancel before any receipt.
+\* timer (failure, worker exit or intervening admission). A start during the RPC
+\* can unlink the reserved handle without changing the dispatched fence.
 ReclaimAck ==
     /\ reclaim = "dispatched" /\ ~reclaimInFlight /\ pool = "running" /\ reclaimBoot = boot
     /\ \/ reclaim' = "none" /\ reclaimBoot' = 0
-       \/ ~starting /\ reclaim' = "waiting" /\ UNCHANGED reclaimBoot
+       \/ ~reclaimSawStart /\ reclaim' = "waiting" /\ UNCHANGED reclaimBoot
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
                    restart, stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N, S>>

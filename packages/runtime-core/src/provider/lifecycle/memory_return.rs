@@ -512,12 +512,14 @@ struct IdleStop {
 }
 
 fn cancel_idle_stop(provider_root: &Path) -> bool {
-    fs::remove_file(provider_root.join(IDLE_STOP_FILE)).is_ok()
+    state::check_private_directory(provider_root).is_ok()
+        && fs::remove_file(provider_root.join(IDLE_STOP_FILE)).is_ok()
 }
 
 impl IdleStop {
     // Called only under the reclaim lease, before any new work can be admitted.
-    fn arm(provider_root: &Path, request: Request) -> Option<Self> {
+    fn reserve(provider_root: &Path, request: Request) -> Option<Self> {
+        state::check_private_directory(provider_root).ok()?;
         cancel_idle_stop(provider_root);
         let marker = OpenOptions::new()
             .write(true)
@@ -558,14 +560,20 @@ impl IdleStop {
         })
     }
 
-    fn wait(self, candidate: &Candidate) {
+    fn wait(self, candidate: &Candidate, delay: Duration) {
         let provider_root = root(candidate);
-        let deadline = Instant::now() + IDLE_STOP_DELAY;
+        let deadline = Instant::now() + delay;
         while self.pending(&provider_root) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 // A start can cancel between this last poll and lease acquisition.
-                let _ = self.stop(candidate);
+                if self.stop(candidate).is_err()
+                    && let Ok(lock) = state::Lock::acquire_existing(&provider_root)
+                    && lock.verify_path(&provider_root).is_ok()
+                    && self.pending(&provider_root)
+                {
+                    cancel_idle_stop(&provider_root);
+                }
                 break;
             }
             std::thread::sleep(remaining.min(Duration::from_secs(5)));
@@ -604,12 +612,18 @@ pub fn cancel_for_start(candidate: &Candidate) -> StartHold {
     let provider_root = root(candidate);
     if !scheduled(&provider_root)
         && super::disk_trim::scheduled(&provider_root).is_none()
-        && !provider_root.join(IDLE_STOP_FILE).exists()
+        && fs::symlink_metadata(provider_root.join(IDLE_STOP_FILE)).is_err()
     {
         return StartHold::NonePending;
     }
-    let Ok(lock) = state::Lock::acquire_existing(&provider_root) else {
-        return StartHold::Busy;
+    let lock = match state::Lock::acquire_existing(&provider_root) {
+        Ok(lock) => lock,
+        // Reclaim holds the lease through its RPC. Unlink only the advisory stop
+        // handle here. Never touch the dispatch fence without the lease.
+        Err(error) if error.code == "provider_busy" && cancel_idle_stop(&provider_root) => {
+            return StartHold::Cancelled;
+        }
+        Err(_) => return StartHold::Busy,
     };
     if lock.verify_path(&provider_root).is_err() {
         return StartHold::Busy;
@@ -660,12 +674,28 @@ pub(super) fn require_settled_for_admission(
     owner: &Owner,
     allow_writes: bool,
 ) -> Result<(), CandidateError> {
+    let record = load_record(provider_root);
     if allow_writes {
         cancel_idle_stop(provider_root);
     }
-    match load_record(provider_root) {
-        RecordState::Absent => Ok(()),
+    match record {
         RecordState::Corrupt => Err(uncertain_error()),
+        RecordState::Valid(ref request)
+            if request.phase == Phase::Dispatched && matches_owner_boot(request, owner) =>
+        {
+            Err(uncertain_error())
+        }
+        // A warm start must fall back to full up for cancellation before pre-start hooks.
+        _ if !allow_writes
+            && (matches!(&record, RecordState::Valid(r) if r.phase == Phase::Scheduled)
+                || fs::symlink_metadata(provider_root.join(IDLE_STOP_FILE)).is_ok()) =>
+        {
+            Err(CandidateError::new(
+                "memory_return_pending",
+                "A full runtime start is needed to cancel pending idle maintenance.",
+            ))
+        }
+        RecordState::Absent => Ok(()),
         RecordState::Valid(request) => match request.phase {
             Phase::Scheduled => {
                 if allow_writes {
@@ -696,14 +726,10 @@ pub(super) fn require_settled_for_admission(
                 Ok(())
             }
             Phase::Dispatched => {
-                if matches_owner_boot(&request, owner) {
-                    Err(uncertain_error())
-                } else {
-                    if allow_writes {
-                        remove_request_file(provider_root);
-                    }
-                    Ok(())
+                if allow_writes {
+                    remove_request_file(provider_root);
                 }
+                Ok(())
             }
         },
     }
@@ -1335,6 +1361,13 @@ fn execute_scheduled_reclaim_with_stats(
             PAGE_CACHE_RECLAIM_SCRIPT
         }
     };
+    // Reserve before dispatch so a start during the RPC can veto the later stop.
+    // Only an affirmative post-down reply transfers the handle to the waiter.
+    let reserved = if request.post_start_run.is_none() {
+        IdleStop::reserve(&provider_root, request.clone())
+    } else {
+        None
+    };
     // Persist the boot-bound dispatch fence BEFORE any guest RPC is sent so that a worker
     // timeout, crash, disconnect, or kernel-blocked guest reclaim fences same-boot admission
     // until the VM boot ends.
@@ -1343,6 +1376,7 @@ fn execute_scheduled_reclaim_with_stats(
         ..request.clone()
     };
     if write_request(&provider_root, &dispatched).is_err() {
+        cancel_idle_stop(&provider_root);
         record_terminal(ReclaimOutcome::ReclaimUncertain, probed_stats.as_ref());
         return ReclaimOutcome::ReclaimUncertain;
     }
@@ -1356,8 +1390,10 @@ fn execute_scheduled_reclaim_with_stats(
     );
     let outcome = settle_guest_reclaim(&provider_root, result);
     record_terminal(outcome, probed_stats.as_ref());
-    if outcome == ReclaimOutcome::Reclaimed && request.post_start_run.is_none() {
-        *idle_stop = IdleStop::arm(&provider_root, request);
+    if outcome == ReclaimOutcome::Reclaimed {
+        *idle_stop = reserved.filter(|stop| stop.pending(&provider_root));
+    } else if reserved.is_some() {
+        cancel_idle_stop(&provider_root);
     }
     outcome
 }
@@ -1472,7 +1508,7 @@ pub fn run_memory_return_worker(candidate: &Candidate) {
         {
             // No lease or worker lock while waiting. A later down gets its own worker.
             if let Some(stop) = idle_stop {
-                stop.wait(candidate);
+                stop.wait(candidate, IDLE_STOP_DELAY);
             }
             return;
         }
@@ -1773,6 +1809,12 @@ mod tests {
         // Simulate `hack down` cleanup transitioning live -> idle and scheduling reclaim.
         let scheduled = schedule_request(&provider_root, true, true, &running, 1_000).unwrap();
         assert_eq!(scheduled.phase, Phase::Scheduled);
+        assert_eq!(
+            require_settled_for_admission(&provider_root, &running, false)
+                .unwrap_err()
+                .code,
+            "memory_return_pending"
+        );
 
         // Simulate `hack down`'s final read-only `graph inspect` (`OwnedGuest::connect_cleanup`,
         // `enforce_budget == false`): it acquires the provider lease, calls `on_connect(..., false)`,
@@ -1842,14 +1884,62 @@ mod tests {
         ] {
             assert!(second.check(&root, &changed).is_err());
         }
+        assert_eq!(
+            require_settled_for_admission(&root, &owner, false)
+                .unwrap_err()
+                .code,
+            "memory_return_pending"
+        );
+        assert!(second.pending(&root));
         on_connect(&root, &owner, true).unwrap();
         assert!(!second.pending(&root));
+        second.wait(&candidate, IDLE_STOP_DELAY);
         let third = reclaim();
         let mut fence = third.request.clone();
         fence.phase = Phase::Dispatched;
         write_request(&root, &fence).unwrap();
         assert!(third.check(&root, &owner).is_err());
         assert_eq!(load_record(&root), RecordState::Valid(fence));
+        fs::write(request_path(&root), "corrupt").unwrap();
+        assert!(third.check(&root, &owner).is_err());
+        assert_eq!(
+            require_settled_for_admission(&root, &owner, false)
+                .unwrap_err()
+                .code,
+            UNCERTAIN_CODE
+        );
+    }
+
+    #[test]
+    fn start_during_reclaim_vetoes_stop_without_removing_dispatch_fence() {
+        let home = TempHome::new("stop-dispatch");
+        let candidate = home.candidate();
+        let root = init_provider_lock(&candidate);
+        let owner = owner_with(&candidate, "running", "owner", Some("boot"));
+        schedule_request(&root, true, true, &owner, 0).unwrap();
+        let mut stop = None;
+        let outcome = execute_scheduled_reclaim_with_stats(
+            &candidate,
+            &mut stop,
+            DELAY_MS,
+            |_| Ok(owner.clone()),
+            |_, _| Ok(()),
+            |_, _, _| None,
+            |_, _, _, _, _| {
+                assert_eq!(cancel_for_start(&candidate), StartHold::Cancelled);
+                assert!(matches!(
+                    load_record(&root),
+                    RecordState::Valid(Request {
+                        phase: Phase::Dispatched,
+                        ..
+                    })
+                ));
+                agent::SettledExec::CompletedOk(RECLAIM_CONFIRMED_MARKER.into())
+            },
+        );
+        assert_eq!(outcome, ReclaimOutcome::Reclaimed);
+        assert!(stop.is_none());
+        assert_eq!(load_record(&root), RecordState::Absent);
     }
 
     #[test]
@@ -1879,8 +1969,20 @@ mod tests {
         owner.save(&candidate).unwrap();
         let request = schedule_request(&root, true, true, &owner, 0).unwrap();
         cancel_scheduled(&root);
-        let stop = IdleStop::arm(&root, request).unwrap();
-        for phase in ["sleep-intent", "sleeping", "wake-intent", "ready-observed"] {
+        let stop = IdleStop::reserve(&root, request.clone()).unwrap();
+        let build = hold_build_lock(&candidate);
+        assert_eq!(stop.stop(&candidate).err().unwrap().code, "provider_busy");
+        stop.wait(&candidate, Duration::ZERO);
+        assert!(!root.join(IDLE_STOP_FILE).exists());
+        drop(build);
+        let stop = IdleStop::reserve(&root, request).unwrap();
+        for phase in [
+            "sleep-intent",
+            "sleeping",
+            "wake-intent",
+            "reconciled-cleanup-only",
+            "ready-observed",
+        ] {
             write_compose_run(&candidate, "a", phase);
             assert_eq!(
                 stop.stop(&candidate).err().unwrap().code,
@@ -1968,6 +2070,20 @@ mod tests {
 
         // 3. Held image build fence (`run/image-builds/active.lock`) while provider lease is free.
         schedule_request(&provider_root, true, true, &running, 40_000).unwrap();
+        let build_lock_file = hold_build_lock(&candidate);
+        let outcome = execute_reclaim_if_idle(
+            &candidate,
+            56_000,
+            |c| Ok(owner_with(c, "running", "tok-a", Some("boot-a"))),
+            |_, _| Ok(()),
+            |_, _, _, _, _| panic!("must not reclaim while an image build fence is held"),
+        );
+        assert_eq!(outcome, ReclaimOutcome::SkippedNotIdle);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        drop(build_lock_file);
+    }
+
+    fn hold_build_lock(candidate: &Candidate) -> File {
         let builds_dir = candidate.state_root.join("run/image-builds");
         state::private_directory(&builds_dir).unwrap();
         let build_lock_file = OpenOptions::new()
@@ -1983,16 +2099,7 @@ mod tests {
             unsafe { libc::flock(build_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        let outcome = execute_reclaim_if_idle(
-            &candidate,
-            56_000,
-            |c| Ok(owner_with(c, "running", "tok-a", Some("boot-a"))),
-            |_, _| Ok(()),
-            |_, _, _, _, _| panic!("must not reclaim while an image build fence is held"),
-        );
-        assert_eq!(outcome, ReclaimOutcome::SkippedNotIdle);
-        assert_eq!(load_record(&provider_root), RecordState::Absent);
-        drop(build_lock_file);
+        build_lock_file
     }
 
     #[test]

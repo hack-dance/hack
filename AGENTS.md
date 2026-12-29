@@ -164,6 +164,10 @@ before reporting readiness. If the reported base or file count looks stale, comp
 job's merge parents and tree with a trial merge of the live base and PR head.
 Check full CI separately. This does not authorize a merge or publication.
 
+On reruns, check the job attempt and timestamps before trusting
+`gh run view --job <job_id> --log-failed`. Read the original failure from
+`GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs` with the original job ID.
+
 Record useful decisions or regressions in the closest source, test, or doc. When fclt
 is available and writeback is authorized, use a project writeback with a concrete
 asset and evidence. Drafting does not authorize global promotion or canonical apply.

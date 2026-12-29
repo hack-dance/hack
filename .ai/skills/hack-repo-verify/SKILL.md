@@ -71,6 +71,18 @@ cargo build --locked --manifest-path packages/lifecycle-supervisor/Cargo.toml --
 HACK_TEST_REQUIRE_SUPERVISOR=1 HACK_TEST_SUPERVISOR_BINARY="$PWD/.hack-local/target/lifecycle-integration/debug/hack-lifecycle-supervisor" bun test tests/autostart-lifecycle-intent.test.ts tests/lifecycle-supervisor-controller.test.ts
 ```
 
+When bundle contents change, test candidate daemons with the release layout and
+every shipped CLI present. Identify the daemon owner by its executable path.
+
+In CLI reap tests, wait for a complete, newline-terminated PID before sending
+the signal and starting the exit deadline. Check that a delayed PID still passes
+and that omitting the signal trips the deadline.
+
+For foreground Compose shutdown, test a client that exits 0 on the first interrupt
+while services keep running. Check the project's container IDs before fixture
+teardown, as in `attached_interrupt_waits_for_survivors_when_compose_exits_early`
+in [the lifecycle tests](../../../packages/hack-cli/tests/compose_lifecycle.rs).
+
 For desktop release-unit checks, run Cargo from `apps/desktop`. Both mise and
 rustup read [the desktop toolchain](../../../apps/desktop/rust-toolchain.toml).
 Clear an inherited `RUSTUP_TOOLCHAIN` when using rustup. Check `rustc --version`
@@ -272,6 +284,10 @@ failure, cancellation and missing evidence for a selected job.
 A required-check success notification or empty/successful `statusCheckRollup` does not prove full CI completion.
 Match the `pull_request` CI workflow's `headSha` to the PR head and require `status: completed`, `conclusion: success`,
 alongside every visible check and review thread; a queued or absent workflow leaves exact-head CI unverified.
+
+A `ci:mac` PR can prove a cold Apple Silicon build finishes. To verify cache
+saves and Intel builds, dispatch full CI on the branch and check both results.
+Verify the cache restore separately on a subsequent run.
 
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
 light PRs run the four Linux shards and report deferred macOS paths.

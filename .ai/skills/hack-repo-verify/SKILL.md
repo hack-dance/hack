@@ -346,6 +346,11 @@ not default local-product requirements; use them only for explicitly scoped work
 
 ## Verify the verifier
 
+When isolating checkout pollution, check the suspected ignored paths at the
+repository root directly before and after the run. Compare file contents as well
+as existence so an overwrite is visible. A clean `git status` can hide both new
+and modified ignored files.
+
 Treat unavailable prerequisites, ignored tests, cached results and timeouts explicitly.
 For socket-shutdown tests under nextest, assert actual EOF and let the CI
 watchdog bound hangs. For process-group teardown, use the production census

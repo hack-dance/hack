@@ -9,7 +9,7 @@
 # provider pins or MCP bundle, and nothing in it is code signed.
 set -eu
 umask 077
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 if [ "$#" -ne 2 ]; then
   echo "Usage: scripts/build-compose-candidate.sh /absolute/new/bundle-directory --version=5.MINOR.PATCH-next.N" >&2
   exit 64
@@ -35,7 +35,7 @@ if [ -e "$1" ] || [ -L "$1" ]; then
   echo "Refusing to replace an existing output path" >&2
   exit 73
 fi
-parent=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P)
+parent=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P)
 out="$parent/$(basename -- "$1")"
 cd "$repo"
 case "$(rustc --version)" in "rustc 1.97.1 "*) ;; *) echo "Pinned Rust 1.97.1 is required" >&2; exit 69 ;; esac
@@ -62,7 +62,7 @@ cp dist/hack-config-compiler "$out/hack-config-compiler"
 cp packages/config-compiler/generated/hack.project.schema.json "$out/hack.project.schema.json"
 cp packages/config-compiler/generated/hack.local.schema.json "$out/hack.local.schema.json"
 cp scripts/hack-v5.sh "$out/hack-v5"
-cp docs/guides/candidate-install.md "$out/README.md"
+bun scripts/docs/installer-pin.ts "$version" < docs/guides/candidate-install.md > "$out/README.md"
 printf '%s\n' "$metadata" > "$out/prerelease.json"
 chmod 755 "$out/hack-cli" "$out/hack-cli-compat" "$out/hack-v5" "$out/hack-lifecycle-supervisor" "$out/hack-config-compiler"
 chmod 600 "$out/README.md" "$out/prerelease.json" "$out/hack.project.schema.json" "$out/hack.local.schema.json"

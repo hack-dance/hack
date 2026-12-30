@@ -193,6 +193,26 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
     const stablePid = started.json.data?.daemon?.pid;
     expect(typeof stablePid).toBe("number");
     try {
+      const candidateStatus = (args: readonly string[]) =>
+        children.run({
+          cmd: [join(bundle, "hack-v5"), "daemon", "status", ...args],
+          cwd: root,
+          env: { ...env, HACK_RUNTIME_BACKEND: "compose" },
+        });
+      const preview = await candidateStatus(["--json"]);
+      expect(preview.exitCode).toBe(1);
+      expect(JSON.parse(preview.stdout)).toMatchObject({
+        status: "incompatible",
+        pid: stablePid,
+        next_step: null,
+        start_refusal: expect.stringContaining(
+          "installation that started hackd"
+        ),
+      });
+      const human = await candidateStatus([]);
+      expect(human.exitCode).toBe(1);
+      expect(human.stdout + human.stderr).toContain("daemon stop");
+      expect(human.stdout + human.stderr).not.toContain("daemon restart");
       for (const command of ["start", "restart", "stop"]) {
         const result = await json(
           [join(bundle, "hack-v5"), "daemon", command, "--json"],

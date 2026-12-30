@@ -2,7 +2,6 @@
 //! incomplete inventory is never evidence that a checkout has no data.
 use super::{
     client::{Client, PROTOCOL},
-    foreground::internal_store,
     ownership,
     target::Selection,
 };
@@ -12,7 +11,7 @@ use crate::{
 };
 use serde_yaml_ng::Value;
 use std::{
-    env, fs,
+    env,
     path::Path,
     time::{Duration, Instant},
 };
@@ -134,54 +133,16 @@ fn declared(model: &Value, name: &str) -> Option<Vec<String>> {
     Some(volumes)
 }
 
-fn no_additions(s: &Selection) -> Option<()> {
-    let dir = &s.project.dir;
-    let branch = s.instance.branch.as_deref();
-    if !absent(&internal_store(dir, branch)?) {
-        return None;
-    }
-    for key in ["COMPOSE_FILE", "COMPOSE_ENV_FILES"] {
-        if env::var_os(key).is_some_and(|v| !v.is_empty())
-            || s.globals.get(key).is_some_and(|v| !v.is_empty())
-        {
-            return None;
-        }
-    }
-    for path in [dir.to_owned(), dir.join(".internal")] {
-        if absent(&path) {
-            continue;
-        }
-        if !path.symlink_metadata().ok()?.is_dir() {
-            return None;
-        }
-        for entry in fs::read_dir(path).ok()? {
-            let file = entry
-                .ok()?
-                .file_name()
-                .into_string()
-                .ok()?
-                .to_ascii_lowercase();
-            if (file.starts_with("compose.") || file.starts_with("docker-compose."))
-                && (file.ends_with(".override.yml") || file.ends_with(".override.yaml"))
-            {
-                return None;
-            }
-        }
-    }
-    if let Some(branch) = branch {
-        let folder = dir.join(".branch");
-        if !absent(&folder)
-            && (!folder.symlink_metadata().ok()?.is_dir()
-                || !absent(&folder.join(format!("compose.{branch}.override.yml")))
-                || !absent(&folder.join(format!("compose.{branch}.runtime.override.yml"))))
-        {
-            return None;
-        }
-    }
-    Some(())
+mod overrides;
+
+#[derive(PartialEq)]
+enum Evidence {
+    Label,
+    Generated,
+    Empty,
 }
 
-fn volumes(s: &Selection, client: &Client, name: &str, end: Instant) -> Option<bool> {
+fn volumes(s: &Selection, client: &Client, name: &str, end: Instant) -> Option<Evidence> {
     let list = |filter: &str, format: &str| {
         capture(
             client,
@@ -200,16 +161,16 @@ fn volumes(s: &Selection, client: &Client, name: &str, end: Instant) -> Option<b
                 return None;
             }
         }
-        return Some(true);
+        return Some(Evidence::Label);
     }
-    no_additions(s)?;
+    let inputs = overrides::observe(s, name)?;
     for volume in declared(&s.yaml, name)? {
         let found = list(&format!("name={volume}"), "{{.Name}}")?;
         if found.lines().any(|row| !plain_name(row) || row == volume) {
             return None;
         }
     }
-    Some(false)
+    Some(inputs)
 }
 
 fn reachable(client: &Client, end: Instant) -> Option<()> {
@@ -346,10 +307,18 @@ fn observe(
     if owned == Some(true) {
         return Some(true);
     }
-    if volumes(s, client, name, end)? {
+    let evidence = volumes(s, client, name, end)?;
+    if evidence == Evidence::Label {
         return owned.is_none().then_some(true);
     }
-    (daemon(client, end)? == before).then_some(false)
+    if daemon(client, end)? != before || overrides::observe(s, name)? != evidence {
+        return None;
+    }
+    // Generated files indicate Compose use, never an empty Native store.
+    if evidence == Evidence::Generated {
+        return owned.is_none().then_some(true);
+    }
+    Some(false)
 }
 
 fn malformed_services(project: &Project) -> bool {

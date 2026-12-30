@@ -2108,7 +2108,7 @@ function emitRemoteLifecycleJson(opts: {
   });
 }
 
-async function buildBranchComposeOverride(opts: {
+export async function buildBranchComposeOverride(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly branch: string;
   readonly devHost: string;
@@ -4712,7 +4712,7 @@ async function pinComposeCheckout(
   };
 }
 
-async function resolveRuntimeDevHost(opts: {
+export async function resolveRuntimeDevHost(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly branch: string | null;
 }): Promise<string> {
@@ -4936,7 +4936,7 @@ function warnUnreachableIngress(
   }
 }
 
-async function resolveCaddyHostsForBranch(opts: {
+export async function resolveCaddyHostsForBranch(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly composeFile: string;
   readonly branch: string | null;
@@ -5001,7 +5001,7 @@ async function resolveInternalTlsPaths(opts: {
   return { caPath, bundlePath };
 }
 
-function buildInternalExtraHosts(opts: {
+export function buildInternalExtraHosts(opts: {
   readonly caddyIp: string | null;
   readonly caddyHosts: readonly string[];
   readonly managedExtraHosts: Record<string, string>;
@@ -5165,7 +5165,7 @@ async function writeInternalComposeOverride(opts: {
   return opts.path;
 }
 
-function resolveInternalSettings(
+export function resolveInternalSettings(
   cfg: Awaited<ReturnType<typeof readProjectConfig>>
 ): {
   readonly dns: boolean;
@@ -5246,7 +5246,7 @@ async function classifyComposeFileServicesForOpen(
  * CoreDNS override to non-ingress services can break external DNS resolution
  * on remote nodes when cross-bridge CoreDNS routing is unavailable.
  */
-async function readComposeServicesForInternalOverride(
+export async function readComposeServicesForInternalOverride(
   composeFile: string
 ): Promise<readonly InternalOverrideService[]> {
   const text = await readTextFile(composeFile);
@@ -5464,7 +5464,7 @@ async function resolveBranchDevHost(opts: {
   );
 }
 
-function resolveBranchAliasHost(opts: {
+export function resolveBranchAliasHost(opts: {
   readonly devHost: string;
   readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
 }): string | null {

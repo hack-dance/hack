@@ -279,23 +279,92 @@ fn a_network_deadline_does_not_claim_both_networks_are_absent() {
 }
 
 #[test]
-fn missing_stack_directories_transfer_before_selecting_the_engine() {
-    for dir in ["caddy", "logging"] {
-        let f = installed();
-        fs::write(
-            f.path.join("global/hack.config.json"),
-            r#"{"logging":{"enabled":true}}"#,
-        )
-        .unwrap();
-        fs::rename(f.path.join("global").join(dir), f.path.join("elsewhere")).unwrap();
-        let out = command(&f, &f.binary, "healthy").output().unwrap();
-        assert_eq!(out.status.code(), Some(42), "{dir}: {out:?}");
-        assert!(!f.path.join("status.calls").exists());
-        assert_eq!(
-            fs::read_to_string(f.path.join("replayed")).unwrap(),
-            "replay\n"
-        );
+fn missing_stack_paths_report_uninstalled_without_spawning_in_missing_directories() {
+    for missing_file in [false, true] {
+        for dir in ["caddy", "logging"] {
+            let f = installed();
+            fs::write(
+                f.path.join("global/hack.config.json"),
+                r#"{"logging":{"enabled":true}}"#,
+            )
+            .unwrap();
+            let mut path = f.path.join("global").join(dir);
+            if missing_file {
+                path.push("docker-compose.yml");
+            }
+            fs::rename(&path, f.path.join("elsewhere")).unwrap();
+            let report = read(&f, &f.binary, "healthy");
+            assert_eq!(report["summary"]["ok"], false);
+            assert_eq!(report[dir]["ok"], false);
+            assert_eq!(report[dir]["services"], serde_json::json!([]));
+            assert!(
+                report[dir]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hack global install")
+            );
+            assert_eq!(
+                report[if dir == "caddy" { "logging" } else { "caddy" }]["ok"],
+                true
+            );
+            if dir == "caddy" {
+                assert!(report["proxy_network"]["ok"].is_null());
+            }
+            let calls = fs::read_to_string(f.path.join("status.calls")).unwrap();
+            assert_eq!(
+                calls.lines().filter(|s| s.starts_with("compose ")).count(),
+                1
+            );
+            assert!(!calls.contains(&format!("/{dir}/docker-compose.yml")));
+            assert!(!f.path.join("replayed").exists());
+            assert!(!path.exists());
+        }
     }
+}
+
+#[test]
+fn empty_native_home_reports_the_shared_stack_selection_in_both_formats() {
+    let f = installed();
+    for dir in ["caddy", "logging"] {
+        fs::rename(f.path.join("global").join(dir), f.path.join(dir)).unwrap();
+    }
+    for json in [false, true] {
+        let mut cmd = command(&f, &f.binary, "healthy");
+        cmd.env("HACK_RUNTIME_BACKEND", "native");
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("HACK_RUNTIME_BACKEND=compose"), "{text}");
+        assert!(!text.contains("hack global install"));
+        if json {
+            let report: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(report["summary"]["caddy_ok"], false);
+            assert_eq!(report["logging"]["enabled"], false);
+        }
+    }
+    let calls = fs::read_to_string(f.path.join("status.calls")).unwrap();
+    assert!(
+        !calls
+            .lines()
+            .any(|s| s.starts_with("compose ") || s.starts_with("inspect "))
+    );
+    assert!(!f.path.join("replayed").exists());
+    assert!(!f.path.join("global/caddy").exists());
+    assert!(!f.path.join("global/logging").exists());
+}
+
+#[test]
+fn dangling_stack_directory_is_not_a_missing_installation() {
+    let f = installed();
+    let dir = f.path.join("global/caddy");
+    fs::rename(&dir, f.path.join("elsewhere")).unwrap();
+    symlink(f.path.join("missing"), &dir).unwrap();
+    let out = command(&f, &f.binary, "healthy").output().unwrap();
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+    assert!(!f.path.join("status.calls").exists());
 }
 
 #[test]

@@ -854,14 +854,16 @@ mod tests {
         });
         let stop = |hash: &str| {
             let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            // A matching stop can close the peer immediately. On macOS,
+            // setting the timeout after that close can fail with EINVAL.
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             client
                 .write_all(
                     format!("POST /stop?identity={hash} HTTP/1.1\r\nHost: local\r\n\r\n")
                         .as_bytes(),
                 )
-                .unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut rest = Vec::new();
             let _ = client.read_to_end(&mut rest);

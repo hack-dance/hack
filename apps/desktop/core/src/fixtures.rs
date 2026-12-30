@@ -742,6 +742,7 @@ pub fn project(f: Fixture) -> ProjectsPayload {
         }
     }
     ProjectsPayload {
+        registry_only: false,
         generated_at: Some("2026-01-01T09:00:00Z".into()),
         detail_level: None,
         runtime_ok: Some(f != Fixture::EngineDown),

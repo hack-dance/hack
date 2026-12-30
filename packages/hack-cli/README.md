@@ -65,6 +65,30 @@ Compose. An empty inventory requires the same daemon before and after the
 read. Ambiguous ownership, a changed daemon or conflicting stores stop the
 request. An authored Native owner uses the selected executable and home,
 and a detached owner repeats selection before accepting work.
+
+After `hack down`, a Compose project can have no containers, named volumes
+or saved launch. Automatic selection keeps it on Compose when Hack can
+reproduce the retained runtime metadata for this checkout and branch.
+The selector checks generated environment references, branch labels and
+internal routing inputs before and after checking Docker. It does not
+start a VM, fetch secrets or refresh DNS to make this decision. A file
+name alone is insufficient. A changed daemon, an unrecognized override,
+an unlabelled volume with a conflicting name or an ambiguous owner stops
+automatic selection. A branch checks the main copy's retained metadata
+under its own project name. If services, routes, host names or certificate
+mounts changed after a stop and Hack cannot reproduce the old inputs,
+it leaves both stores alone and asks for an explicit engine.
+
+When the preview chooses Compose for `up`, `down` or `restart`, it uses
+the caller's Compose registry for the always-on setting, locks and shared
+helpers. The Native preview registry stays separate. Check existing
+always-on entries in both homes after an upgrade. An older preview may
+have written an entry in the other home. Hack does not copy or remove
+those entries. If an older preview cannot select a **known Compose**
+checkout after a stop, run `HACK_RUNTIME_BACKEND=compose hack up` there.
+Check the engine and data location before using this override. Never use
+it to resolve a conflict between two stores.
+
 An automatic Native selection stays with that project type for the whole
 command. A named project must still have its original registration ID after
 the inventory check. A later activity timestamp can safely change.
@@ -2631,7 +2655,10 @@ A candidate starts its detached daemon through the adjacent `hack-v5`
 launcher. It checks the kernel's socket peer PID before using a version
 reply. If the process has no PID file, the API does not respond or the
 version differs, the candidate leaves the running daemon alone. Stop it
-with the installation that started it. Candidates cannot install or
+with the installation that started it. When the candidate reaches an
+incompatible daemon, `daemon status --json` leaves `next_step` null and
+explains the handoff in `start_refusal`. Stop the daemon before switching
+preview versions and start it again with the new launcher. Candidates cannot install or
 uninstall the login service. An isolated Hack home or a disabled service
 manager also prevents changes to the user's login service.
 
@@ -2676,6 +2703,25 @@ process takes over the socket, the client sends it no request. Metrics
 report an unavailable daemon and listings use direct observation. If
 local inputs cannot be verified after a daemon request, the listing
 reports an error without replaying the command.
+
+The daemon reuses the Docker scan and checks current checkout ownership
+and saved worktree mappings for each response. The shared inventory worker
+reports Native status as unknown so a slow guest cannot hold up the list.
+Desktop checks Native services separately with `ps`. The CLI reads Native
+state directly when a listing needs live status. If the registry or engine
+setting changes during a read, or the daemon cannot establish ownership,
+it declines the snapshot.
+
+When a registered Compose project is itself a verified linked Git worktree
+with no other registered checkouts, a full inventory can include
+`compose_auto_branch`. This is the branch slug the checkout selects by
+default. Its entry in `branch_copies` identifies the branch's Compose
+project. The unsuffixed `compose_project` still names the main instance.
+Use the explicit branch to read its logs. If a detached HEAD or ambiguous
+branch prevents automatic selection, `compose_project_unresolved` marks
+the target unavailable. The other projects remain visible. Hack leaves the
+registration, other checkouts and the default engine alone.
+
 Candidate runs never start a stable daemon.
 Service-managed startup, stale records and unsupported socket layouts
 transfer before the first API request.
@@ -3068,6 +3114,13 @@ into a restart of the whole VM. The dashboard uses a fingerprint of the project
 record from its private status check. If another command replaces
 the record, press `g` to refresh before trying the action again.
 
+After a Direct VM restart or an interactive shell, the dashboard checks
+status before reopening logs. It follows the new instance even if the
+service keeps its name. The log pane retains earlier messages. If the
+stream closes, press `f` to reconnect without repeating the restart.
+Status and log reads can wait up to one second for the project lock.
+Hack never retries a command or a restart to recover a stream.
+
 Native and adopted projects stream one selected service at a time.
 An adopted log reader holds the same lock as status and service actions.
 Automatic status refresh pauses during that stream. Press `g` to close
@@ -3369,10 +3422,16 @@ the DNS result also appears separately. Service and network reads wait up to
 15 seconds. A network list timeout reports `E_TIMEOUT`. You can interrupt
 the command even if the program receiving its output stops reading.
 
-Ordinary status can offer to start a stopped backend. Startup, missing
-stack directories and legacy integration settings can still require the
-compatibility executable. Once Docker answers, an interrupted or failed
-status check never dispatches the command a second time.
+If a stack directory or its Compose file is absent, status reports the
+missing installation and checks the other stack independently. A Native
+preview can have a separate home. Use
+`HACK_RUNTIME_BACKEND=compose hack global status` to inspect the shared
+Compose stack for that invocation. This leaves the default engine unchanged.
+
+Ordinary status can offer to start a stopped backend. Startup and legacy
+integration settings can still require the compatibility executable.
+Once Docker answers, an interrupted or failed status check never dispatches
+the command a second time.
 
 Use `hack global status --json --observe` to inspect the stack without
 starting Docker, the daemon or a service. The result distinguishes a

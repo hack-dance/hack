@@ -177,15 +177,30 @@ fn unreadable_daemon_never_runs_the_registry_writing_cli_listing() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+fn recovery_script(hack: &std::path::Path, action: &str) {
+    test_support::script(
+        hack,
+        format!(
+            r#"#!/bin/sh
+if [ "$*" = "daemon status --json" ]; then
+    echo '{{"status":"running","running":true,"version":"5.0.0","cli_version":"5.0.0","api_compatible":true}}'
+    exit 0
+fi
+{action}
+"#
+        ),
+    );
+}
+
 #[test]
-fn daemon_recovery_runs_only_the_requested_command_and_checks_its_exit() {
+fn daemon_recovery_preflights_restart_and_checks_the_requested_commands_exit() {
     use hack_desktop_core::runner::CliRunner;
     use hack_desktop_core::source::{DaemonRecovery, LiveSource, Source};
     let home = temp_dir("recover");
     let hack = home.join("hack");
-    test_support::script(
+    recovery_script(
         &hack,
-        "#!/bin/sh\nprintf '%s' \"$*\" > \"$HACK_HOME/called\"\nif [ \"$2\" = restart ]; then echo 'daemon could not restart' >&2; exit 1; fi\n",
+        "printf '%s' \"$*\" > \"$HACK_HOME/called\"\nif [ \"$2\" = restart ]; then echo 'daemon could not restart' >&2; exit 1; fi\n",
     );
     let source = LiveSource {
         cache: Default::default(),
@@ -219,9 +234,9 @@ fn daemon_recovery_runs_the_selected_cli_in_its_checked_context() {
     use hack_desktop_core::source::{DaemonRecovery, LiveSource, Source};
     let home = temp_dir("recover-checked");
     let hack = home.join("hack");
-    test_support::script(
+    recovery_script(
         &hack,
-        "#!/bin/sh\n{ echo \"mcp=$HACK_MCP_COMMAND\"; echo \"stray=${STRAY_SETTING:-unset}\"; echo \"home=$HACK_HOME\"; } > \"$HACK_HOME/env\"\necho 'stdout diagnostic: socket in use'\necho 'stderr detail' >&2\nexit 1\n",
+        "{ echo \"mcp=$HACK_MCP_COMMAND\"; echo \"stray=${STRAY_SETTING:-unset}\"; echo \"home=$HACK_HOME\"; } > \"$HACK_HOME/env\"\necho 'stdout diagnostic: socket in use'\necho 'stderr detail' >&2\nexit 1\n",
     );
     let source = LiveSource {
         cache: Default::default(),

@@ -252,6 +252,10 @@ fn diagnostic(app: &HackApp, list: &ListView, banner: &Banner) -> Option<Notice>
             update,
         } => {
             let (summary, action) = match update {
+                UpdateSide::Owner => (
+                    banner.text(),
+                    Action::Guide(hack_desktop_core::setup::PREVIEW_DAEMON_DOC.into()),
+                ),
                 UpdateSide::Cli => (
                     format!(
                         "hackd {daemon} is newer than CLI {cli}. Update the CLI using its installation method."

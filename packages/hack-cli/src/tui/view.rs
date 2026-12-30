@@ -168,6 +168,38 @@ impl View {
         })
     }
 
+    // After a restart or an attach, status must establish the current Direct
+    // binding before we spend the one request to open a new log stream.
+    pub fn ready_to_follow(&self, refreshing: bool) -> bool {
+        self.verified
+            && !(refreshing
+                && (self.snapshot.backend == Backend::Adopted || self.snapshot.direct.is_some()))
+    }
+
+    pub fn log_source_changed(&self, next: &Snapshot) -> bool {
+        let previous = &self.snapshot;
+        next.backend != previous.backend
+            || next.waiting_for_start() != previous.waiting_for_start()
+            || next.name != previous.name
+            || next.adoption != previous.adoption
+            || next.direct != previous.direct
+            || self
+                .selected_instance(next)
+                .is_some_and(|id| self.selected_instance(previous) != Some(id))
+    }
+
+    // An in-place Direct restart can keep both the project mapping and the
+    // service name. Never use log identity to authorize a shell.
+    fn selected_instance<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a str> {
+        let name = self.selection.as_ref()?;
+        snapshot
+            .services
+            .iter()
+            .find(|s| &s.name == name)?
+            .log_instance
+            .as_deref()
+    }
+
     pub fn live_service(&self) -> Option<&str> {
         (self.snapshot.backend.single_stream())
             .then_some(self.selection.as_deref())
@@ -462,6 +494,8 @@ impl View {
                     format!("find  {}", self.query)
                 }
             )
+        } else if self.verified && self.snapshot.direct.is_some() && !self.log_notice.is_empty() {
+            format!(" {} · {}", self.notice, self.log_notice)
         } else {
             format!(" {}", self.notice)
         };
@@ -641,6 +675,61 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_follow_waits_for_status_then_rebinds_only_the_selected_instance() {
+        let mut view = View::with_history("app".into(), History::with_limits([7, 7, 7]));
+        let snapshot = |first: &str, second: &str| {
+            let doc = serde_json::json!({"ok":true,"data":{
+                "backend":"native", "dashboardDirect":"a".repeat(64),
+                "items":[{"service":"api","state":"running","container":first.repeat(64),"dashboardShell":first.repeat(64)},
+                         {"service":"web","state":"running","container":second.repeat(64),"dashboardShell":second.repeat(64)}]
+            }});
+            Snapshot::parse(&serde_json::to_vec(&doc).unwrap(), "app").unwrap()
+        };
+        assert!(!view.ready_to_follow(false));
+        view.update(snapshot("b", "c"));
+        assert_eq!(view.live_service(), Some("api"));
+        assert!(!view.ready_to_follow(true));
+        assert!(view.ready_to_follow(false));
+        assert!(!view.log_source_changed(&snapshot("b", "c")));
+        assert!(!view.log_source_changed(&snapshot("b", "d")));
+        let mut degraded = snapshot("b", "c");
+        degraded.services[1].state = "exited".into();
+        for service in &mut degraded.services {
+            service.session = None;
+        }
+        assert!(!view.log_source_changed(&degraded));
+        view.update(degraded);
+        let attach = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(view.key(attach), Intent::None);
+        assert!(!view.log_source_changed(&snapshot("b", "c")));
+        assert!(view.log_source_changed(&snapshot("d", "c")));
+        view.update(snapshot("d", "c"));
+        assert!(!view.log_source_changed(&snapshot("d", "c")));
+
+        view.notice = "restart finished".into();
+        view.log_notice = "Logs unavailable · f to reconnect".into();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(102, 26)).unwrap();
+        terminal.draw(|frame| view.draw(frame)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("restart finished · Logs unavailable · f to reconnect"));
+        assert_eq!(
+            view.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)),
+            Intent::Refresh
+        );
+        view.snapshot.direct = None;
+        assert!(view.ready_to_follow(true));
+        view.snapshot.backend = Backend::Adopted;
+        assert!(!view.ready_to_follow(true));
+    }
 
     #[test]
     fn native_shell_uses_only_one_current_running_binding() {

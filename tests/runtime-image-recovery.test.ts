@@ -364,6 +364,15 @@ test("only native smoke-tested layouts reach the publisher", async () => {
     "runtime-oci-${{ matrix.os }}"
   );
   expect(smoke).toBeGreaterThan(downloadIndex);
+  const tags = verify.find((step) =>
+    step.run?.includes("scripts/resolve-runtime-image-tags.ts")
+  );
+  expect(tags?.run).toContain("--no-dockerhub");
+  expect(tags?.run).toContain("--no-floating");
+  expect(verify[smoke]?.env).toMatchObject({
+    RUNTIME_TAG: "${{ steps.tags.outputs.runtime_tags }}",
+    SLIM_TAG: "${{ steps.tags.outputs.slim_tags }}",
+  });
   expect(verify[smoke]?.env?.IMAGE_ACTION).toBe(
     "${{ inputs.reuse_verified && 'smoke' || 'build' }}"
   );

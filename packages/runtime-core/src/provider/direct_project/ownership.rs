@@ -16,6 +16,7 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -191,7 +192,7 @@ pub struct Enrollment {
     pub id: String,
 }
 
-fn root(candidate: &Candidate, scope: &Scope) -> Result<PathBuf, CandidateError> {
+fn project_root(candidate: &Candidate, scope: &Scope) -> Result<PathBuf, CandidateError> {
     let plan = candidate.plan_with_branch(&scope.project, scope.branch.as_deref())?;
     if plan.namespace != scope.namespace
         || plan.source != scope.project
@@ -207,7 +208,7 @@ fn root(candidate: &Candidate, scope: &Scope) -> Result<PathBuf, CandidateError>
 }
 
 pub fn exists(candidate: &Candidate, scope: &Scope) -> Result<bool, CandidateError> {
-    let path = root(candidate, scope)?;
+    let path = project_root(candidate, scope)?;
     crate::reject_aliased_state(&path)?;
     path.try_exists().map_err(state::io)
 }
@@ -221,21 +222,53 @@ fn private_child(path: &Path) -> Result<Directory, CandidateError> {
     Directory::read(path)
 }
 
+pub(super) enum Access {
+    Create,
+    Existing,
+    Observe(Duration),
+}
+
+impl Access {
+    pub(super) fn for_action(action: &str, timeout_ms: u64) -> Self {
+        match action {
+            "ps" | "logs" => Self::Observe(Duration::from_millis(timeout_ms.min(1000))),
+            _ => Self::Existing,
+        }
+    }
+}
+
 impl Enrollment {
-    pub fn open(candidate: &Candidate, scope: &Scope, fresh: bool) -> Result<Self, CandidateError> {
-        let root = root(candidate, scope)?;
+    pub(super) fn open(
+        candidate: &Candidate,
+        scope: &Scope,
+        access: Access,
+    ) -> Result<Self, CandidateError> {
+        let root = project_root(candidate, scope)?;
         let id = format!("d{}", &scope.owner[..16]);
         let stack = project_stack_dir(candidate, &id)?;
         let receipt = root.join("owner.json");
         let project = Directory::read(&scope.project)?;
-        let lease = if fresh {
-            state::private_directory(root.parent().ok_or_else(invalid)?)?;
-            private_child(&root)?;
-            state::Lock::acquire(&root)?
-        } else {
-            state::Lock::acquire_existing(&root)?
+        let lease = match access {
+            Access::Create => {
+                state::private_directory(root.parent().ok_or_else(invalid)?)?;
+                private_child(&root)?;
+                state::Lock::acquire(&root)?
+            }
+            Access::Existing => state::Lock::acquire_existing(&root)?,
+            Access::Observe(wait) => {
+                // A follow and a status refresh can overlap. Wait only for the
+                // lease, then revalidate both paths before reading the owner.
+                let lease = state::Lock::acquire_existing_waiting(&root, wait)?;
+                lease.verify_path(&root)?;
+                if project_root(candidate, scope)? != root
+                    || Directory::read(&scope.project)? != project
+                {
+                    return Err(changed());
+                }
+                lease
+            }
         };
-        let owner = if fresh {
+        let owner = if matches!(access, Access::Create) {
             state::private_directory(stack.parent().ok_or_else(invalid)?)?;
             let owner = Owner {
                 version: 1,

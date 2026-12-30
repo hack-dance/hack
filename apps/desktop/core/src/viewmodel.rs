@@ -570,7 +570,7 @@ impl AppModel {
                 ..
             }) => match UpdateSide::for_versions(d, cli) {
                 UpdateSide::Daemon => Some(DaemonRecovery::Restart),
-                UpdateSide::Cli => None,
+                UpdateSide::Cli | UpdateSide::Owner => None,
             },
             Some(SourceError::DaemonUnavailable { .. }) => Some(DaemonRecovery::Restart),
             _ => None,
@@ -673,6 +673,26 @@ impl AppModel {
     /// Apply one event. Returns `true` when the app should refresh now.
     pub fn apply(&mut self, event: Event) -> bool {
         match event {
+            // Saved names can fill an initial blank window. They have no
+            // checkout or branch identities and cannot invalidate a live
+            // selection, its log stream or an unsaved environment edit.
+            Event::Refreshed(Ok(s))
+                if s.projects.registry_only
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|old| !old.projects.registry_only) =>
+            {
+                self.apply(Event::Refreshed(Err(SourceError::DaemonUnavailable {
+                    cli: s.cli_version,
+                    daemon: s.daemon.map(|d| d.version),
+                    compatible: true,
+                    shared_with: None,
+                    message:
+                        "hackd could not refresh the project list. Showing the last live result."
+                            .into(),
+                })))
+            }
             Event::Refreshed(Ok(mut s)) => {
                 let previous_checkout = self.selected_row().and_then(|row| row.repo_root);
                 self.keep_pending_native(&mut s);
@@ -1439,10 +1459,20 @@ impl AppModel {
             } else {
                 st.actions().to_vec()
             },
-            note: if !key.is_main() && row.repo_root.is_none() {
+            note: if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.projects.registry_only)
+            {
+                Some("Saved project. Live status, logs and controls are unavailable until hackd can report this checkout.".into())
+            } else if !key.is_main() && row.repo_root.is_none() {
                 Some(UNKNOWN_CHECKOUT_NOTE.to_owned())
             } else if row.is_native() {
                 Some(NATIVE_ACTIONS_NOTE.to_owned())
+            } else if let Some(branch) = &row.compose_auto_branch {
+                Some(format!(
+                    "This worktree selects {branch}. Select that branch for logs and controls."
+                ))
             } else if row.compose_project_unresolved {
                 Some("The Compose project name could not be resolved.".into())
             } else if !can_target {
@@ -1477,7 +1507,10 @@ impl AppModel {
     }
 
     fn can_target_compose(&self, row: &ProjectRow) -> bool {
-        if row.compose_project_unresolved || row.checkout_verified == Some(false) {
+        if row.compose_auto_branch.is_some()
+            || row.compose_project_unresolved
+            || row.checkout_verified == Some(false)
+        {
             return false;
         }
         let Some(expected) = &row.compose_project else {
@@ -3413,6 +3446,51 @@ mod tests {
                 .iter()
                 .any(|service| service.running && service.compose_container)
         );
+    }
+
+    #[test]
+    fn a_linked_checkout_never_opens_main_logs_for_its_automatic_branch() {
+        let mut snapshot = fixtures::snapshot(Fixture::GroupedSidebar).unwrap();
+        let project = snapshot
+            .projects
+            .projects
+            .iter_mut()
+            .find(|p| p.name == "storefront")
+            .unwrap();
+        project.runtime = None;
+        project.compose_project = Some("storefront".into());
+        project.branch_copies[0].compose_project = Some("storefront--release-2".into());
+        let mut model = AppModel::new();
+        model.apply(Event::Refreshed(Ok(snapshot.clone())));
+        model.apply(Event::Select("storefront".into()));
+        assert!(model.selected_runtime_target().is_some());
+        let project = snapshot
+            .projects
+            .projects
+            .iter_mut()
+            .find(|p| p.name == "storefront")
+            .unwrap();
+        let mut value = serde_json::to_value(&*project).unwrap();
+        value["compose_auto_branch"] = "release-2".into();
+        *project = serde_json::from_value(value).unwrap();
+        model.apply(Event::Refreshed(Ok(snapshot)));
+        model.apply(Event::Select("storefront".into()));
+        let main = model.detail().unwrap();
+        assert!(!main.runtime_addressable && model.selected_runtime_target().is_none());
+        assert!(!main.actions.contains(&Action::Start));
+        assert!(
+            main.note
+                .as_deref()
+                .is_some_and(|s| s.contains("release-2"))
+        );
+        model.apply(Event::SelectInstance(branch("release-2")));
+        let selected = model.selected_runtime_target().unwrap();
+        assert_eq!(
+            selected.compose_project.as_deref(),
+            Some("storefront--release-2")
+        );
+        assert_eq!(selected.root, "/work/storefront");
+        assert!(model.detail().unwrap().runtime_addressable);
     }
 
     #[test]

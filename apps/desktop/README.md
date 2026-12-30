@@ -131,7 +131,40 @@ The app reads the hackd that the selected CLI reports
 (`hack daemon status --json` → `socket_path`), not a socket under `HACK_HOME`.
 `hack-next` keeps its own hackd and registry. If the list is empty, compare
 the selected CLI's `projects` output with the installation that started
-your projects. Start and Restart hackd run the selected CLI with
+your projects. On first load, if a matching daemon responds with
+`inventory_unavailable`, Desktop asks the same CLI for saved names with
+`projects --observe --json`.
+It checks the daemon's identity before and after the read. For a preview
+without an explicit backend, the read stays in the Native home even if a
+global preference would select Compose. These names have unknown
+runtime status and no logs or controls. A timeout or version mismatch still
+shows the daemon error.
+
+If Desktop already has a live list for that installation, a declined refresh
+marks the list stale. Your selected branch, log filter and open editor stay
+in place. Switching installations clears the previous list.
+
+A preview with only Native projects, saved names or an empty list offers
+**Check Compose**. It runs the selected CLI once with the Compose backend
+and `projects --observe --runtime --all --summary --json`. Only this button
+requests the separate snapshot. It never supplies actionable daemon rows.
+Changing the CLI or loading live Compose rows clears the snapshot.
+
+A linked Git worktree can be the registered project folder. If it selects a
+branch automatically, choose that branch in the sidebar for logs and controls.
+Desktop keeps the main instance separate. Disabling automatic branch selection
+in the project makes its normal main target available again.
+
+The global `runtime.engine` preference can select Compose for project
+discovery while `hack-next daemon status --json` still reports the preview
+socket. Compare that status with
+`HACK_RUNTIME_BACKEND=compose hack-next daemon status --json` to check
+which daemon owns each list. This override applies to one command.
+An empty preview list does not mean that Compose stopped your projects.
+Use the CLI that owns those projects for changes. Checking the Compose list
+does not move them, restart a daemon or change the global engine.
+
+Start and Restart hackd run the selected CLI with
 `HACK_MCP_COMMAND` naming the same executable, so hackd is never started from
 another `hack` on `PATH`.
 
@@ -142,10 +175,16 @@ A running daemon alone cannot confirm a restart. Setup shows any error
 saving your CLI choice until you select a CLI successfully.
 
 Equal version strings match. Otherwise the app asks the CLI
-(`api_compatible`) once per version pair. An older hackd offers Restart hackd;
-a newer one offers `hack update`. When another install shares the same hackd
+(`api_compatible`) once per version pair. With a stable CLI an older hackd
+offers **Restart hackd** and a newer one offers `hack update`. A v5 preview
+cannot replace an incompatible daemon. Stop it with the installation that
+started it, select the preview and start hackd. See
+[Upgrade the preview daemon](../../docs/versions/v5/guides/desktop-app.md#upgrade-the-preview-daemon).
+When another install shares the same hackd
 home, a mismatch offers neither, because the other install would replace
-hackd again.
+hackd again. A forwarding launcher that reports the same absolute executable
+path, version and backend as the selected CLI counts as the same install.
+A matching version or socket alone is insufficient.
 
 Live reads refresh every 2 s with a matching hackd and retry every 10 s when it
 is unavailable. Without a matching hackd the list shows Unknown states and

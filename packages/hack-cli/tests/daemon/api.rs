@@ -1,5 +1,7 @@
 //! Real private Unix sockets and exact CLI responses. All service managers
 //! are fixtures and every home, including the short socket fallback, is ours.
+#[path = "inventory.rs"]
+mod inventory;
 use super::setup;
 use crate::common::Fixture;
 use serde_json::{Value, json};
@@ -179,6 +181,27 @@ fn daemon_status_separates_pid_api_and_stale_files() {
         assert_eq!(data["api_compatible"], false);
         assert_eq!(data["next_step"], "hack daemon restart");
     }
+    let candidate = |args: &[&str]| {
+        listen(
+            &h.socket(),
+            &[reply(r#"{"version":"other"}"#)],
+            &["/v1/status"],
+            || {
+                h.command(&f, &f.binary, args)
+                    .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+                    .output()
+                    .unwrap()
+            },
+        )
+    };
+    let report = status(&candidate(&["status", "--json"]), "incompatible");
+    assert!(report["next_step"].is_null());
+    let remedy = report["start_refusal"].as_str().unwrap();
+    assert!(remedy.contains("daemon stop") && remedy.contains("daemon start"));
+    let text = candidate(&["status"]);
+    assert_eq!(text.status.code(), Some(1));
+    let diagnostic = String::from_utf8(text.stderr).unwrap();
+    assert!(diagnostic.contains(remedy) && !diagnostic.contains("daemon restart"));
     fs::write(h.socket(), "").unwrap();
     assert_eq!(status(&read(), "stale")["stale_reason"], "socket_only");
     detached(&f);

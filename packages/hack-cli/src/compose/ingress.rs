@@ -37,6 +37,15 @@ impl Addresses {
         })
     }
 
+    pub(in crate::compose) fn recorded() -> Option<Self> {
+        let root = settings::home()?.join("caddy");
+        let dir = Directory::hold(&root, false)?;
+        let state = Snapshot::read(&root)?;
+        let pair = Self::explicit()?.or(state.cached()??);
+        dir.check()?;
+        state.current().then_some(pair)
+    }
+
     pub fn complete(self) -> bool {
         self.dns.is_some() && self.caddy.is_some()
     }

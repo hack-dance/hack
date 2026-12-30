@@ -220,6 +220,10 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
     });
   }
 
+  await copyFile({
+    from: resolve(repoRoot, "LICENSE"),
+    to: resolve(releaseDir, "LICENSE"),
+  });
   await copyIfPresent({
     path: resolve(repoRoot, "README.md"),
     destDir: releaseDir,

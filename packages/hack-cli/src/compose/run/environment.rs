@@ -51,7 +51,15 @@ impl Layout {
 
 /// Accept only an exact current or pre-header reference document. A
 /// comment alone does not establish that every entry is value-free.
+pub(in crate::compose) fn reference_input(s: &Selection, bytes: &[u8]) -> Option<()> {
+    reference_layout(bytes, Some(s))
+}
+
 fn recognized(bytes: &[u8]) -> Option<()> {
+    reference_layout(bytes, None)
+}
+
+fn reference_layout(bytes: &[u8], selected: Option<&Selection>) -> Option<()> {
     let text = std::str::from_utf8(bytes).ok()?;
     if text == EMPTY {
         return Some(());
@@ -64,7 +72,9 @@ fn recognized(bytes: &[u8]) -> Option<()> {
     let mut layout = Layout::default();
     for (service, spec) in doc.get("services")?.as_mapping()? {
         let service = service.as_str()?;
-        if !crate::compose::freshness::service_name(service) {
+        if !crate::compose::freshness::service_name(service)
+            || selected.is_some_and(|s| !s.compose.services.iter().any(|key| key == service))
+        {
             return None;
         }
         for (key, value) in spec.get("environment")?.as_mapping()? {
@@ -75,6 +85,11 @@ fn recognized(bytes: &[u8]) -> Option<()> {
             let name = value.as_str()?.strip_prefix("${")?.strip_suffix('}')?;
             if layout.text.is_empty() {
                 layout.legacy = name == key;
+            }
+            // Legacy interpolation can be cleaned up by its writer, but
+            // does not identify a Hack-generated input during discovery.
+            if selected.is_some() && layout.legacy {
+                return None;
             }
             let shared = name == managed::reference(service, key, true);
             layout.add(service, key, shared)?;

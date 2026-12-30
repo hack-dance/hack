@@ -1,3 +1,5 @@
+pub(crate) mod inventory;
+
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
 use gpui_kit::base::{Popover, TestSupportExt as _};

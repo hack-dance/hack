@@ -157,7 +157,7 @@ fn observe_native(
         if signal.load(Ordering::Relaxed) != 0 {
             return Some(());
         }
-        p.live.observation = Some(if p.checkout.present && missing_native(exe)? {
+        p.live.observation = Some(if !p.checkout.present || missing_native(exe)? {
             crate::native::direct::listing::Observation::Unavailable
         } else {
             if p.checkout.native && !cfg!(direct_authored) {

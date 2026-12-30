@@ -1,7 +1,9 @@
 //! Keep runtime sampling separate from projection. The daemon reuses the
 //! same view, checkout selection and registration plan as a direct read.
 //! Registry and intent are read anew even for a warm runtime snapshot.
-use super::{Engines, autostart, direct, live, meta, registry, rows, sessions, view};
+use super::{
+    Engines, Listing, autostart, direct, listing_rows, live, meta, registry, sessions, view,
+};
 use crate::{cli::CLI, output, project, settings};
 use serde_json::{Value, json};
 use std::{ffi::OsString, sync::atomic::AtomicUsize, time::Instant};
@@ -133,8 +135,37 @@ impl Snapshot {
             .transpose()
             .ok()?;
         let mut projects = timings.measure("project_views_ms", || {
-            rows(&data, filter.as_deref(), &engines)
+            listing_rows(
+                &data,
+                filter.as_deref(),
+                &engines,
+                Listing::ObserveRuntime,
+                Some(signal),
+            )
         })?;
+        // Only the Docker scan is cached. A metadata-only view cannot
+        // establish linked checkout ownership or the state of a Native VM.
+        // An automatic selection with saved Direct state still needs the
+        // invoking CLI's machine decision, which a daemon cannot assume.
+        if engines.environment.is_none()
+            && engines.global.is_none()
+            && projects
+                .iter()
+                .any(|p| p.checkout.engine.is_none() && super::direct_candidate(p.row))
+        {
+            return None;
+        }
+        // The inventory worker also serves Compose ps and long polls. It
+        // must never wait for a guest. Desktop reads Native ps separately
+        // after showing the list, and the CLI observes its own live targets.
+        for p in &mut projects {
+            if engines.select(p.checkout.engine).0 == "native" {
+                p.live.observation = Some(crate::native::direct::listing::Observation::Unavailable);
+            }
+        }
+        if crate::process::interrupted_exit(signal).is_some() {
+            return None;
+        }
         let mut scan = self.scan.clone();
         if !query.global {
             let home = settings::home()?;
@@ -161,7 +192,10 @@ impl Snapshot {
                 });
             }
         }
-        if registry::read(&registry).as_ref() != Some(&data) {
+        if registry::read(&registry).as_ref() != Some(&data)
+            || Engines::read(&path, None)?.global != engines.global
+            || crate::process::interrupted_exit(signal).is_some()
+        {
             return None;
         }
         let observation = view::Observation {

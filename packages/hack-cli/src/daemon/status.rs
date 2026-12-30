@@ -13,6 +13,10 @@ use crate::{
 use serde::Serialize;
 use std::{io, path::Path, process::ExitCode, sync::atomic::AtomicUsize, time::Duration};
 
+// The candidate control path refuses to signal an incompatible daemon.
+// No command using the selected launcher alone can replace that owner.
+const OWNER_STOP: &str = "Use the Hack installation that started hackd to run `daemon stop`. Then run `daemon start` with this preview.";
+
 pub(super) fn read_pid(root: &Path) -> Option<i64> {
     let contents = settings::read_regular(&root.join("hackd.pid"), 4096).ok()?;
     let value = settings::trim(std::str::from_utf8(&contents).ok()?);
@@ -109,6 +113,9 @@ impl Report<'_> {
         let message = match self.status {
             "running" => format!("hackd running (pid {pid})"),
             "starting" => format!("WARN: hackd starting (pid {pid}): API not responding yet"),
+            "incompatible" if self.next_step.is_none() => {
+                format!("WARN: hackd is incompatible with this preview. {OWNER_STOP}")
+            }
             "incompatible" => {
                 format!("WARN: hackd is running but incompatible with this CLI; run `{next}`")
             }
@@ -169,8 +176,11 @@ pub(super) fn status(
         return Ok(code);
     }
     let ok = api.compatible();
+    let needs_owner = !ok && api.reachable && super::control::candidate_run();
     let (status, issue, step) = if ok {
         ("running", None, None)
+    } else if needs_owner {
+        ("incompatible", Some("incompatible"), None)
     } else if api.reachable {
         let command = if seen.requires_install {
             "hack daemon install"
@@ -208,7 +218,13 @@ pub(super) fn status(
         }),
         issue,
         next_step: step,
-        start_refusal: if ok { None } else { paths.refusal.as_deref() },
+        start_refusal: if ok {
+            None
+        } else if needs_owner {
+            Some(OWNER_STOP)
+        } else {
+            paths.refusal.as_deref()
+        },
         pid,
         socket_path: &paths.socket,
         socket_exists,

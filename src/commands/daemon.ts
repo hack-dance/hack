@@ -1166,7 +1166,12 @@ async function handleDaemonStatus({
     apiCompatible: api.compatible,
     serviceLoaded: launchdStatus?.loaded === true,
   });
-  const report = await withSystemdIncompatibleNextStep({ report: baseReport });
+  // A preview cannot stop a different version, even through a launcher
+  // that points at the same socket. Match the native CLI's handoff.
+  const needsOwner = baseReport.status === "incompatible" && isCandidateRun();
+  const report = needsOwner
+    ? { ...baseReport, nextStep: null }
+    : await withSystemdIncompatibleNextStep({ report: baseReport });
   const service = launchdStatus
     ? summarizeLaunchdService({
         status: launchdStatus,
@@ -1176,9 +1181,13 @@ async function handleDaemonStatus({
     : await resolveSystemdSummary({ paths });
   const dockerBackend = await detectDockerBackend();
   const dockerStatus = await buildDockerStatusProbe();
-  // Why a start would be refused, read-only; only meaningful while stopped.
-  const startRefusal =
-    report.status === "running" ? null : diagnoseDaemonPaths({ paths });
+  let startRefusal: string | null = null;
+  if (needsOwner) {
+    startRefusal =
+      "Use the Hack installation that started hackd to run `daemon stop`. Then run `daemon start` with this preview.";
+  } else if (report.status !== "running") {
+    startRefusal = diagnoseDaemonPaths({ paths });
+  }
 
   if (args.options.json) {
     outputDaemonStatusJson({
@@ -1307,7 +1316,9 @@ function reportDaemonStatus(opts: {
 
   if (report.status === "incompatible") {
     logger.warn({
-      message: `hackd is running but incompatible with this CLI; run \`${report.nextStep}\``,
+      message: report.nextStep
+        ? `hackd is running but incompatible with this CLI; run \`${report.nextStep}\``
+        : `hackd is running but incompatible with this CLI. ${opts.startRefusal}`,
     });
     logLaunchdStatus({ launchdStatus, running: true });
     logSystemdStatus({ service: opts.service });

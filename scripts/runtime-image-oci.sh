@@ -24,7 +24,10 @@ check_config() {
 build_native() {
   local platform=$1 layout=$2
   [[ ! -e "$layout" ]]
-  docker buildx build --platform "$platform" --file "$dockerfile" \
+  # BuildKit uses the export name to bind provenance to the platform image.
+  local tag
+  if [[ "$variant" == slim ]]; then tag=${SLIM_TAG:?}; else tag=${RUNTIME_TAG:?}; fi
+  docker buildx build --platform "$platform" --file "$dockerfile" --tag "$tag" \
     --build-arg "HACK_VERSION=$version" --build-arg "VCS_REF=$revision" \
     --build-arg "BUILD_DATE=$(date -u +%FT%TZ)" \
     --provenance=mode=min --output "type=oci,tar=false,dest=$layout" .
@@ -43,6 +46,26 @@ smoke_native() {
   if [[ "$variant" == slim ]]; then
     bash scripts/portable-container-smoke.sh "$tag" "$platform"
   fi
+}
+
+# Read the provenance statement from the copied OCI layout. Its subject
+# must name the same platform image as the attestation descriptor.
+has_provenance_subject() {
+  local descriptors=$1 blobs=$2 native proof statement
+  native=$(jq -er '.[] | select(.platform.os == "linux") | .digest' "$descriptors") || return 1
+  proof=$(jq -er '.[] | select(.platform.os == "unknown") | .digest' "$descriptors") || return 1
+  [[ "$native" =~ ^sha256:[0-9a-f]{64}$ && "$proof" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  statement=$(jq -er '
+    .layers[] | select(.mediaType == "application/vnd.in-toto+json" and
+      (.annotations["in-toto.io/predicate-type"] // "" | startswith("https://slsa.dev/provenance/")))
+    | .digest
+  ' "$blobs/${proof#sha256:}") || return 1
+  [[ "$statement" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  jq -es --arg hash "${native#sha256:}" '
+    length == 1 and (.[0] |
+      (.predicateType | startswith("https://slsa.dev/provenance/")) and
+      (.subject | type == "array" and length > 0 and all(.[]; .digest.sha256 == $hash)))
+  ' "$blobs/${statement#sha256:}" >/dev/null
 }
 
 # Docker BuildKit exports an image and its provenance as siblings. Keep the
@@ -96,6 +119,13 @@ assemble() {
   local actual
   actual=$(skopeo inspect --raw "oci:$check" | sha256sum | cut -d' ' -f1)
   [[ "$actual" == "$digest" ]]
+  # Older verified archives can have empty subjects. Warn without changing
+  # the recovered bytes or the existing rules for archive reuse.
+  for arch in amd64 arm64; do
+    if ! has_provenance_subject "$dest/$arch.json" "$check/blobs/sha256"; then
+      echo "::warning::Could not confirm the provenance subject for $variant linux/$arch" >&2
+    fi
+  done
   echo "$variant $version sha256:$digest"
 }
 

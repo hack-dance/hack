@@ -245,14 +245,17 @@ impl HackApp {
     /// (Re)open the stream for the selected project and current filter.
     pub(crate) fn open_logs(&mut self, cx: &mut Context<Self>) {
         self.logs.close();
-        if self
+        if let Some(detail) = self
             .model
             .detail()
-            .is_some_and(|detail| !detail.runtime_addressable)
+            .filter(|detail| !detail.runtime_addressable)
         {
-            self.logs
-                .model
-                .unavailable("The displayed runtime has no current checkout or Compose target.");
+            self.logs.model.unavailable(
+                detail
+                    .note
+                    .as_deref()
+                    .unwrap_or("The displayed runtime has no current checkout or Compose target."),
+            );
             self.refresh_log_rows();
             cx.notify();
             return;

@@ -171,13 +171,13 @@ impl Request<'_> {
         if self.cmd.flag("summary") && data["detail_level"] != "summary" {
             return None;
         }
-        if self.cmd.path == "status"
-            && data["projects"]
-                .as_array()?
-                .iter()
-                .any(|row| row["engine"] == "native" || row["backend"] == "native")
-        {
-            // A daemon snapshot cannot prove a current VM boot and HTTPS lease.
+        if data["projects"].as_array()?.iter().any(|row| {
+            (row["engine"] == "native" || row["backend"] == "native")
+                && (self.cmd.path == "status" || row["status"] == "unknown")
+        }) {
+            // The inventory worker does not probe guests. Resolve unknown
+            // Native rows locally, but keep a matching observed listing.
+            // Status always needs a fresh boot and HTTPS lease check.
             return None;
         }
         let doc = data.as_object_mut()?;

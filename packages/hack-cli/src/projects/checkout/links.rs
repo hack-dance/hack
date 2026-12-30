@@ -1,6 +1,8 @@
 //! The registry supplies display history. Only Git membership allows
 //! a checkout to supply services, route settings or automatic copies.
-use super::{Checkout, Copy, Hosts, copies, input, legacy, ordinary, ordinary_inputs};
+use super::{
+    BranchSelection, Checkout, Copy, Hosts, copies, input, legacy, ordinary, ordinary_inputs,
+};
 use crate::{inputs::absent, project::Project, projects::copies::select, worktree};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -36,6 +38,43 @@ fn base(name: String, own: Option<&Checkout>) -> Copy {
     }
 }
 
+fn automatic_enabled(config: &Value) -> Option<bool> {
+    match config
+        .get("worktree")
+        .and_then(|w| w.get("auto_branch").or_else(|| w.get("autoBranch")))
+    {
+        Some(value) => value.as_bool(),
+        None => Some(true),
+    }
+}
+
+// A linked worktree can itself be the only registered checkout. Treating it
+// as Git's primary would either decline the entire inventory or send a
+// supposedly unqualified main command to the automatic branch. Never
+// discover siblings or borrow the primary's runtime in this case.
+pub(super) fn standalone(
+    root: &Path,
+    config: &Value,
+    signal: &AtomicUsize,
+) -> Option<BranchSelection> {
+    if root.canonicalize().ok()? != root || worktree::enclosing(root)? != Some(root) {
+        return None;
+    }
+    let link = worktree::linked(root, signal)??;
+    if !automatic_enabled(config)? {
+        return link
+            .unchanged(root, signal)
+            .then_some(BranchSelection::Main);
+    }
+    if let Some(slug) = link.branch(root, signal) {
+        return Some(BranchSelection::Automatic(slug));
+    }
+    // A detached HEAD or a slug collision does not invalidate the other
+    // registrations. Still require the original membership and identity.
+    link.unchanged(root, signal)
+        .then_some(BranchSelection::Unresolved)
+}
+
 fn read(
     root: &Path,
     branch: Option<&str>,
@@ -67,13 +106,7 @@ fn read(
     if !config.is_object() || config.get("schema_version").is_some() || !ordinary(&config, false) {
         return None;
     }
-    let auto = match config
-        .get("worktree")
-        .and_then(|w| w.get("auto_branch").or_else(|| w.get("autoBranch")))
-    {
-        Some(value) => value.as_bool()?,
-        None => true,
-    };
+    let auto = automatic_enabled(&config)?;
     let usage = legacy(&project, &config, &mut item, remaining)?;
     item.services.as_ref()?;
     let automatic = match branch {

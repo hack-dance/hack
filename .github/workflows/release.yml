@@ -341,6 +341,9 @@ jobs:
           # The installers are rendered once, in create-release, from all four archives.
           mkdir "$RUNNER_TEMP/cli"
           cp dist/release/hack-"$RELEASE_VERSION"-*.tar.gz "$RUNNER_TEMP/cli/"
+      - name: Stage the native source asset
+        if: matrix.os == 'macos-15'
+        run: cp dist/release/hack-native-sources.tar "$RUNNER_TEMP/cli/"
       - uses: actions/upload-artifact@v4
         with:
           name: stable-cli-${{ matrix.os }}

@@ -270,6 +270,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build and verify complete native bundle
         run: scripts/build-native-candidate.sh "$HACK_PRERELEASE_BUNDLE" "--version=$HACK_PRERELEASE_VERSION"
+      - name: Assemble and verify VMM notices and native sources
+        run: bun scripts/native-release-sources.ts "$HACK_PRERELEASE_BUNDLE.vmm" "$RUNNER_TEMP"
       - name: Sign and notarize native and VMM binaries
         shell: bash
         env:
@@ -346,7 +348,7 @@ jobs:
               assets/native/overlay-template.ext4.zst \
               assets/native/agent-rootfs.tar.gz \
               notarization.json \
-              notarized-binaries.sha256 > SHA256SUMS
+              LICENSE THIRD-PARTY-NOTICES.txt notarized-binaries.sha256 > SHA256SUMS
           )
       # HACK-2263: with a fake stable `hack` first on PATH and a temp HOME,
       # the bundle's launcher must start the bundle's own hackd, and the CLI
@@ -378,6 +380,14 @@ jobs:
         with:
           name: v5-prerelease-${{ needs.plan.outputs.version }}
           path: ${{ runner.temp }}/prerelease-assets/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain native source asset separately from the installer payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: v5-sources-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/hack-native-sources.tar
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
       - name: Retain signed VMM native bundle
@@ -438,6 +448,14 @@ jobs:
         with:
           name: hack-desktop-${{ needs.plan.outputs.version }}
           path: ${{ runner.temp }}/desktop
+      - uses: actions/download-artifact@v4
+        with:
+          name: v5-sources-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/sources
+      - uses: actions/download-artifact@v4
+        with:
+          name: v5-prerelease-vmm-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/sources/vmm
       - name: Recheck exact head, CI, human approval and tag absence; publish once
         env:
           HACK_PRERELEASE_DESKTOP_ASSETS: ${{ runner.temp }}/desktop

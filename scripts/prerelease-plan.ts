@@ -52,6 +52,7 @@ import {
   requireReleasePlatforms,
 } from "./installer/release-platforms.ts";
 
+import { SOURCE_ASSET, verifyNativeSources } from "./native-release-sources.ts";
 import { publishDraft, releaseClient } from "./prerelease-publish.ts";
 
 export const PRERELEASE_ENVIRONMENT = "v5-prerelease";
@@ -1670,6 +1671,11 @@ async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
   if (publish) {
     const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
     await verifyReleaseAssets({ plan, output, linux: true });
+    // Preserve the exact installer asset set and single-line macOS SHA256SUMS.
+    const sources = join(env("RUNNER_TEMP"), "sources");
+    const source = join(output, SOURCE_ASSET);
+    await copyFile(join(sources, SOURCE_ASSET), source);
+    verifyNativeSources({ source, bundle: join(sources, "vmm") });
     const desktop = env("HACK_PRERELEASE_DESKTOP_ASSETS");
     const downloads = await desktopReleaseAssets({
       root: desktop,
@@ -1684,7 +1690,7 @@ async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
       sha: plan.source_revision,
       title: `Hack ${plan.version}`,
       notes: prereleaseNotes(plan),
-      names: [...releaseAssets(plan), ...downloads],
+      names: [...releaseAssets(plan), SOURCE_ASSET, ...downloads],
       output,
     });
   }

@@ -2,13 +2,29 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkStableReleaseAssets } from "../scripts/installer/check-stable-release-assets.ts";
+import { checkStableReleaseAssets as checkFolder } from "../scripts/installer/check-stable-release-assets.ts";
 import {
   STABLE_ARCHIVE_TARGETS,
   stableArchiveName,
   stableChecksumAssetName,
   writeStableDownloadInstallers,
 } from "../scripts/installer/stable-download.ts";
+
+import {
+  deterministicGzip,
+  writeTar,
+} from "../scripts/lib/deterministic-tar.ts";
+import { NOTICES, SOURCE_ASSET } from "../scripts/native-release-sources.ts";
+
+const sha = (text: string) =>
+  new Bun.CryptoHasher("sha256").update(text).digest("hex");
+const pins = {
+  archive: sha("fixture sources"),
+  notices: sha("fixture notices"),
+};
+function checkStableReleaseAssets(opts: { dir: string; version: string }) {
+  return checkFolder({ ...opts, pins });
+}
 
 const version = "0.0.0-fixture";
 
@@ -20,6 +36,26 @@ async function publishFolder(): Promise<string> {
       `archive for ${target}\n`
     );
   }
+  await writeFile(join(dir, SOURCE_ASSET), "fixture sources");
+  const files = [
+    { name: "LICENSE", data: await Bun.file("LICENSE").bytes() },
+    { name: NOTICES, data: Buffer.from("fixture notices") },
+  ];
+  const tar = writeTar(
+    files.map(({ name, data }) => ({
+      path: `hack-${version}-release/${name}`,
+      data,
+      mode: 0o644,
+      mtime: 0,
+      linkname: "",
+      type: "file",
+    })),
+    0
+  );
+  await writeFile(
+    join(dir, stableArchiveName(version, "darwin-arm64")),
+    deterministicGzip(tar)
+  );
   await writeStableDownloadInstallers({ dir, version, requireAll: true });
   return dir;
 }
@@ -28,7 +64,7 @@ test("a rendered publish folder passes, and the installer refuses a changed host
   const dir = await publishFolder();
   try {
     const result = await checkStableReleaseAssets({ dir, version });
-    expect(result.files).toHaveLength(9);
+    expect(result.files).toHaveLength(10);
     // Every platform the suite runs on is a stable release target.
     expect(result.tamper).toBe(true);
   } finally {
@@ -37,6 +73,7 @@ test("a rendered publish folder passes, and the installer refuses a changed host
 });
 
 test.each([
+  ["missing source archive", SOURCE_ASSET, "missing hack-native-sources.tar"],
   ["a missing installer", "hack-install.sh", "missing hack-install.sh"],
   [
     "a missing checksum file",

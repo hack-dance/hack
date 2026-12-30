@@ -158,3 +158,36 @@ digest locally, select the pinned Xcode via `DEVELOPER_DIR`.
 4. Qualify the updated archive on an Apple Silicon Mac (see the
    [runtime README](../README.md)) before publishing the release asset under the
    `provider-hack-vmm-*` prerelease tag namespace.
+
+## Native notices and source downloads
+
+The stable Apple Silicon archive and the retained preview VMM bundle carry
+`THIRD-PARTY-NOTICES.txt` beside `LICENSE`. The separate release asset
+`hack-native-sources.tar` includes those notices, the provider recipe and
+libkrun patch, public source archives, Alpine build recipes with patches,
+distfiles and license texts. The preview installer keeps its fixed payload
+and single-archive checksum format. Docker, Caddy, BuildKit, Buildx and
+the network tools in `provider-pins.json` are separate downloads.
+
+**Release blocker.** The libkrunfw 5.5.0 reference and Linux 6.18.60 sources
+match the reference Makefile's kernel pin. Correspondence to the shipped
+firmware binary is unverified. Alpine also reports `LGPL-1.0-only` for
+`blkid`. Its source mentions the LGPL without a version. Resolve that
+discrepancy before treating the notices as complete.
+
+For the pinned provider, read-only `debugfs` listings of `/` and
+`/lost+found` on sparse copies of both ext4 templates showed only an
+empty `lost+found`. Inode 12 is the ext4 orphan file. The storage and
+overlay images are logically 20 GiB and 10 GiB respectively. Repeat this
+inspection when either template digest changes.
+
+To check a new pin, use a scratch copy of the staged VMM bundle and run
+`bun scripts/native-release-sources.ts <bundle> <output-directory>`.
+The script reads the guest APK database and matches each origin to the
+aports revision recorded by apk. For Alpine 3.24.4, 68 packages map to
+26 recipes. Check every external distfile against its APKBUILD SHA-512
+before changing `native-sources.lock`. Each row stores SHA-256, archive
+filename, URL and an optional upstream notice member. Inspect the generated
+notices and unpack the source tar into an empty directory. Run
+`shasum -a 256 -c SHA256SUMS` there. Review both output digests in
+`scripts/native-release-sources.ts` independently of the generated manifest.

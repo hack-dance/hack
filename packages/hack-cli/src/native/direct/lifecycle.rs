@@ -43,6 +43,32 @@ struct Request<'a> {
     build: Option<&'a prepare::BuildPlan>,
 }
 
+#[cfg(direct_authored)]
+impl Start<'_> {
+    pub(super) fn remember_authored_up(
+        &self,
+        root: &Path,
+        cmd: &Invocation,
+        store: &Store,
+        doc: &serde_json::Value,
+    ) -> Option<()> {
+        if !store.authored() || store.run()?.direct.phase != crate::saved::direct::Phase::Running {
+            return None;
+        }
+        crate::project::registration::authored_up(
+            root,
+            cmd,
+            self.client.project,
+            doc,
+            self.client.signal,
+            || {
+                self.lock.check()?;
+                self.client.check(store)
+            },
+        )
+    }
+}
+
 impl Request<'_> {
     fn execute(&self, store: &mut Store, time: &mut Timings) -> Option<Outcome> {
         let client = self.client;
@@ -235,6 +261,13 @@ impl Request<'_> {
                 }))
             }
         };
+        #[cfg(direct_authored)]
+        if matches!(result, Outcome::Running(_))
+            && let Definition::Authored { doc, .. } = self.definition
+            && let Some(root) = crate::project::registration::home()
+        {
+            let _ = change.remember_authored_up(&root, cmd, store, doc);
+        }
         if matches!(result, Outcome::Running(_))
             && let Some(source) = review.input.compose()
             && let Some(notice) =

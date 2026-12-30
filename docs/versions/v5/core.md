@@ -32,6 +32,13 @@ stops and restarts, newest first.
 A **service** is one part of a project, such as a web app, API or database. Each
 instance runs its own copy of every service.
 
+If you wrote a native-format project by hand, a successful Native `hack up`
+tries to register the checkout in the selected Hack home. Run
+`hack projects --observe --summary --json` from outside the checkout to check
+the saved entry. `hack down` keeps the project ID. Registration does not enable
+login startup or replace an existing project. If the name is taken or the
+registry is unavailable, use `--path` to select the checkout.
+
 In a Compose checkout, run `hack project target --json` to check which
 instance and environment overlay a command would use. Add `--service web`
 to check whether the project defines a service named `web`. The result

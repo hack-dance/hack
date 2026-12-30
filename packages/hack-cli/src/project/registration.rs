@@ -119,6 +119,51 @@ pub(crate) fn touch_compose(project: &Project, settings: &Value) -> Option<()> {
     touch_at(settings::config_path()?.parent()?, project, settings, false)
 }
 
+/// A ready Native run can introduce a handwritten project without init.
+/// Insert only. A name borrowed from another home, an existing checkout
+/// (including its login policy), or a linked worktree belongs to its owner.
+/// Registration is optional once the runtime has accepted the request.
+pub(crate) fn authored_up(
+    root: &Path,
+    cmd: &crate::cli::Invocation,
+    project: &Project,
+    doc: &Value,
+    signal: &std::sync::atomic::AtomicUsize,
+    current: impl FnOnce() -> Option<()>,
+) -> Option<()> {
+    if cmd.path != "up" || cmd.value("project").is_some() || project.registered_id().is_some() {
+        return None;
+    }
+    let file = inputs::Authored::select(project, project.origin(cmd))?;
+    let name = project_name(&project.root, doc)?;
+    if &hack_config_compiler::read_document(file.text.as_bytes()).ok()? != doc
+        || !crate::projects::autostart::change::primary(&project.root, signal)?
+    {
+        return None;
+    }
+    let directory = directory(root, true)?;
+    let mut edit = Edit::wait(root, &directory, signal)?;
+    if !matches!(
+        super::named::find(&edit.data, &name),
+        Err(super::Lookup::Missing)
+    ) || registry::entries(&edit.data).any(|(row, _)| {
+        row["repoRoot"].as_str().map(Path::new) == Some(project.root.as_path())
+            || row["projectDir"].as_str().map(Path::new) == Some(project.dir.as_path())
+    }) {
+        return None;
+    }
+    edit.prepare(&project.root, &project.dir, doc)?;
+    edit.publish(|| {
+        current().is_some()
+            && crate::projects::autostart::change::primary(&project.root, signal) == Some(true)
+            && inputs::absent(&project.root.join(".dev"))
+            && project.unchanged()
+            && file.unchanged()
+            && crate::process::interrupted_exit(signal).is_none()
+    })
+    .ok()
+}
+
 fn touch_at(root: &Path, project: &Project, settings: &Value, branch: bool) -> Option<()> {
     let directory = directory(root, true)?;
     let mut edit = Edit::begin(root, &directory)?;
@@ -226,4 +271,70 @@ pub(crate) fn prepare_entry(
     }
 
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cli::CLI, saved::direct::tests::fixture};
+    use std::{fs, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn ready_authored_up_only_inserts_an_unclaimed_checkout() {
+        let (_base, p, home) = fixture();
+        let root = home.join("selected");
+        let registry = root.join("projects.json");
+        let signal = AtomicUsize::new(0);
+        let doc = json!({"schema_version":1,"name":"shop-app","services":{"web":{"image":"busybox:1.37"}}});
+        let command = |action: &str| {
+            CLI.parse(&[action, "--path", p.root.to_str().unwrap()].map(Into::into))
+                .unwrap()
+        };
+        let up = command("up");
+        let remember = || authored_up(&root, &up, &p, &doc, &signal, || Some(()));
+        // A Compose-file checkout never enters the authored registration path.
+        assert!(remember().is_none());
+        fs::remove_file(p.dir.join("docker-compose.yml")).unwrap();
+        let file = p.dir.join("hack.config.json");
+        fs::write(&file, doc.to_string()).unwrap();
+        for action in ["down", "restart"] {
+            assert!(authored_up(&root, &command(action), &p, &doc, &signal, || Some(())).is_none());
+        }
+        assert!(authored_up(&root, &up, &p, &doc, &signal, || None).is_none());
+        assert!(
+            authored_up(&root, &up, &p, &doc, &signal, || {
+                fs::write(&file, r#"{"schema_version":1,"name":"replacement"}"#).unwrap();
+                Some(())
+            })
+            .is_none()
+        );
+        assert!(!registry.exists());
+        fs::write(&file, doc.to_string()).unwrap();
+        remember().unwrap();
+        let saved = registry::read(&registry).unwrap();
+        let row = &saved["projects"][0];
+        assert_eq!(row["name"], "shop-app");
+        assert_eq!(row["repoRoot"], json!(p.root));
+        assert!(row.get("autostart").is_none());
+        let preserve = |row: &Value| {
+            let bytes = serde_json::to_vec(&json!({"version":1,"projects":[row]})).unwrap();
+            fs::write(&registry, &bytes).unwrap();
+            assert!(remember().is_none());
+            assert_eq!(fs::read(&registry).unwrap(), bytes);
+        };
+        preserve(row);
+        let mut existing = row.clone();
+        existing["id"] = json!("other-id");
+        existing["name"] = json!("renamed");
+        existing["autostart"] = json!({"branch":null,"paused":true});
+        preserve(&existing);
+        existing["repoRoot"] = json!(home);
+        existing["projectDir"] = json!(home.join(".hack"));
+        existing["worktrees"] = json!([{"path":p.root,"lastSeenAt":"now"}]);
+        preserve(&existing);
+        existing.as_object_mut().unwrap().remove("worktrees");
+        existing["name"] = json!("Shop_App");
+        preserve(&existing);
+        assert!(!home.join("projects.json").exists());
+    }
 }

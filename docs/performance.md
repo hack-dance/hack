@@ -295,6 +295,22 @@ begin while any provider VM process is running. Without the `cold` phase it need
 already running. One run is one sample of a shared
 machine: repeat it and compare medians before drawing a conclusion.
 
+### Profiling a native pool
+
+On macOS, read the auxiliary `phys_footprint` field from `footprint -f bytes`
+for each worker. Record it separately from the mapping total in the `Footprint:`
+header and the RSS reported by `ps`. On one worker the readings differed by
+roughly a factor of three. In the guest, pages mapped by the daemon can also
+count toward the file cache. Use `fincore` to measure resident pages per file.
+Adding the cache to the daemon's RSS can count those pages twice.
+
+When restarting a stopped pool, time admission, VM startup, guest network tool
+setup, engine readiness and final receipt writes separately. Record host
+contention for each sample and keep failed trials separate from successful
+timings. Compare the age of each networking receipt with guest uptime to see
+whether it predates the current boot. Warm images and a clean stop alone do
+not establish that the guest reused the receipts.
+
 ### Native upgrade qualification
 
 Test upgrades separately from timing runs. Use releases with distinct guest

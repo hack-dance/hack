@@ -908,8 +908,9 @@ describe("PR matrix policy", () => {
   });
   test("subset partition retains all selected files and rejects invalid selections", async () => {
     const all = discoverTestFiles({ repoRoot });
+    // One file of each pool; a file that runs in both would be planned twice.
     const selected = [
-      "tests/ci-test-selection.test.ts",
+      "tests/templates.test.ts",
       "tests/native-authored-project-start.test.ts",
     ] as const;
     const pools = await classifyTestPools({ repoRoot, files: all });
@@ -928,6 +929,7 @@ describe("PR matrix policy", () => {
     expect([...linux.shards.flat(), ...mac.shards.flat()].sort()).toEqual(
       [...selected].sort()
     );
+    expect(linux.shards.flat()).toEqual([selected[0]]);
     expect(pools.macos).toContain(selected[1]);
     await expect(
       buildVerifiedPlan({

@@ -575,6 +575,12 @@ export const DOCTOR_OUTPUT_TESTS: Readonly<Record<string, string>> = {
 };
 
 export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
+  "tests/ci-change-scope.test.ts":
+    "CI selection policy must gate the PR that changes it; its macOS run predates the pool table",
+  "tests/ci-test-selection.test.ts":
+    "CI selection policy must gate the PR that changes it, on the Linux host that runs the selector",
+  "tests/ci-trusted-policy.test.ts":
+    "the workflow's scope script must gate the PR that changes it, on the Linux host that runs it",
   "tests/ci-symlink-temp.test.ts":
     "The fixed-list workflow is checked on both hosts, and exact Linux routing is checked on Linux.",
   ...STATIC_GUARD_TESTS,

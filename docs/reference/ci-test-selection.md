@@ -168,6 +168,10 @@ independent Git enumeration still agree before filtering. Duplicate/unknown
 selections fail. Every selected file runs exactly
 once per active host pool or is explicitly deferred. `BOTH_POOL_FILES` deliberately
 runs the named daemon files on both hosts so Linux-only cases are exercised too.
+It also runs the three CI selection policy tests (`tests/ci-change-scope.test.ts`,
+`tests/ci-test-selection.test.ts` and `tests/ci-trusted-policy.test.ts`) on Linux,
+so a PR that changes the policy runs them before merge. The duration table budgets
+about 42 Linux seconds for the three.
 It also runs the portable `open --json` subprocess contract in
 `tests/local-network-hint.test.ts` on light PRs' Linux shards, while preserving
 its macOS hint checks in the macOS pool. A change to CLI commands or shared

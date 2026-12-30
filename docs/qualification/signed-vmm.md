@@ -63,7 +63,9 @@ Require the expected selection and CLI version. The check compares the complete
 archive, installation modes and file inventory. It requires the eight native
 files even when the manager would accept an older bundle without them. It
 checks the signed binary digests, Developer ID signatures, the hypervisor
-entitlement and the retained Apple submission result. The release pins and
+entitlement and the retained Apple submission result. For VMM artifacts with
+notice records, it verifies both `LICENSE` and `THIRD-PARTY-NOTICES.txt` against
+the pinned ZIP manifest. Older manifests omit both files. The release pins and
 workflow identity establish the origin of those records. The check does not
 query Apple or establish the build provenance of the libraries.
 

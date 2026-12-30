@@ -89,6 +89,30 @@ function releaseEvidence(
 }
 
 describe("installed VMM release evidence", () => {
+  test("checks both notice records while accepting legacy VMM manifests", () => {
+    const proof = releaseEvidence();
+    checkVmmEvidence(proof);
+    const files = new Map([
+      ["LICENSE", Buffer.from("license")],
+      ["THIRD-PARTY-NOTICES.txt", Buffer.alloc(290_000, 65)],
+    ]);
+    const lines = [...files].map(([name, data]) => `${hash(data)}  ${name}\n`);
+    const check = (entries: string[]) =>
+      checkVmmEvidence({
+        ...proof,
+        nativeChecksums: Buffer.from(
+          proof.nativeChecksums.toString() + entries.join("")
+        ),
+        readRecord: (name) => files.get(name) ?? Buffer.alloc(0),
+      });
+    check(lines);
+    for (const line of lines) {
+      expect(() => check([line])).toThrow();
+    }
+    files.set("LICENSE", Buffer.from("changed"));
+    expect(() => check(lines)).toThrow("changed VMM evidence: LICENSE");
+  });
+
   test("the companion is required in signing evidence only when installed", () => {
     const old = releaseEvidence(undefined, undefined, true);
     expect(() => checkVmmEvidence(old)).not.toThrow();
@@ -191,8 +215,14 @@ describe("installed VMM release evidence", () => {
     () => {
       const proof = releaseEvidence();
       const root = scratch();
+      const license = Buffer.from("license");
+      const notices = Buffer.alloc(290_000, 65);
       const records = Object.entries({
-        SHA256SUMS: proof.nativeChecksums,
+        SHA256SUMS: Buffer.from(
+          `${proof.nativeChecksums}${hash(license)}  LICENSE\n${hash(notices)}  THIRD-PARTY-NOTICES.txt\n`
+        ),
+        LICENSE: license,
+        "THIRD-PARTY-NOTICES.txt": notices,
         "notarized-binaries.sha256": proof.signingChecksums,
         "notarization.json": proof.receipt,
       }).map(([name, content]) => {
@@ -214,7 +244,10 @@ describe("installed VMM release evidence", () => {
         return zip;
       };
       const full = pack("full.zip", records);
-      const partial = pack("partial.zip", records.slice(0, 2));
+      const partial = pack(
+        "partial.zip",
+        records.filter((path) => !path.endsWith("THIRD-PARTY-NOTICES.txt"))
+      );
       expect(() =>
         compareEvidence(proof.installed, full, digest(full))
       ).not.toThrow();

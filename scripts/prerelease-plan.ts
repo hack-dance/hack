@@ -9,7 +9,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   NATIVE_STORAGE_TOOL_FILE,
   NATIVE_STORAGE_TOOL_MANIFEST,
@@ -1653,6 +1653,26 @@ export function githubApi(): Api {
   return workflowReleaseClient().get;
 }
 
+/** Preserve the exact installer payload and single-line macOS SHA256SUMS. */
+export async function stagePrereleaseSources(opts: {
+  temp: string;
+  output: string;
+  pins?: Parameters<typeof verifyNativeSources>[0]["pins"];
+}) {
+  if (!isAbsolute(opts.temp)) {
+    throw new Error("Publishing requires an absolute RUNNER_TEMP");
+  }
+  const sources = join(opts.temp, "sources");
+  const source = join(opts.output, SOURCE_ASSET);
+  await copyFile(join(sources, SOURCE_ASSET), source);
+  verifyNativeSources({
+    source,
+    bundle: join(sources, "vmm"),
+    pins: opts.pins,
+  });
+  return SOURCE_ASSET;
+}
+
 async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
   if (!plan.publish || env("GITHUB_RUN_ATTEMPT") !== "1") {
     throw new Error(
@@ -1671,11 +1691,10 @@ async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
   if (publish) {
     const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
     await verifyReleaseAssets({ plan, output, linux: true });
-    // Preserve the exact installer asset set and single-line macOS SHA256SUMS.
-    const sources = join(env("RUNNER_TEMP"), "sources");
-    const source = join(output, SOURCE_ASSET);
-    await copyFile(join(sources, SOURCE_ASSET), source);
-    verifyNativeSources({ source, bundle: join(sources, "vmm") });
+    const source = await stagePrereleaseSources({
+      temp: env("RUNNER_TEMP"),
+      output,
+    });
     const desktop = env("HACK_PRERELEASE_DESKTOP_ASSETS");
     const downloads = await desktopReleaseAssets({
       root: desktop,
@@ -1690,7 +1709,7 @@ async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
       sha: plan.source_revision,
       title: `Hack ${plan.version}`,
       notes: prereleaseNotes(plan),
-      names: [...releaseAssets(plan), SOURCE_ASSET, ...downloads],
+      names: [...releaseAssets(plan), source, ...downloads],
       output,
     });
   }

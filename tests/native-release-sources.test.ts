@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import {
   copyFileSync,
+  mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -12,9 +14,12 @@ import { readTar } from "../scripts/lib/deterministic-tar.ts";
 import {
   NOTICES,
   packageNotices,
+  SOURCE_ASSET,
   sourceArchive,
   verifyNativeSources,
 } from "../scripts/native-release-sources.ts";
+
+import { stagePrereleaseSources } from "../scripts/prerelease-plan.ts";
 
 const sha = (bytes: Uint8Array) =>
   new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
@@ -65,5 +70,33 @@ test("the source tar covers the source, patch and notices and rejects changed by
     expect(verify).toThrow("sources.tar");
   } finally {
     rmSync(bundle, { recursive: true, force: true });
+  }
+});
+
+test("preview publication stages the verified source asset only with matching VMM records", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "hack-preview-"));
+  try {
+    const output = join(temp, "out");
+    const bundle = join(temp, "sources/vmm");
+    mkdirSync(bundle, { recursive: true });
+    mkdirSync(output);
+    const notices = Buffer.from("preview notices");
+    const archive = sourceArchive(new Map([[NOTICES, notices]]));
+    const pins = { archive: sha(archive), notices: sha(notices) };
+    const stage = () => stagePrereleaseSources({ temp, output, pins });
+    await expect(
+      stagePrereleaseSources({ temp: "", output, pins })
+    ).rejects.toThrow("RUNNER_TEMP");
+    await expect(stage()).rejects.toThrow(SOURCE_ASSET);
+    copyFileSync("LICENSE", join(bundle, "LICENSE"));
+    writeFileSync(join(temp, "sources", SOURCE_ASSET), archive);
+    await expect(stage()).rejects.toThrow(NOTICES);
+    writeFileSync(join(bundle, NOTICES), notices);
+    expect(await stage()).toBe(SOURCE_ASSET);
+    expect(sha(readFileSync(join(output, SOURCE_ASSET)))).toBe(pins.archive);
+    writeFileSync(join(temp, "sources", SOURCE_ASSET), "tampered");
+    await expect(stage()).rejects.toThrow("mismatch");
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
 });

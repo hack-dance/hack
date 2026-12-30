@@ -44,6 +44,7 @@ const NATIVE = [
 ];
 const SIGNING_MANIFEST = "notarized-binaries.sha256";
 const RECEIPT = "notarization.json";
+const NOTICES = "THIRD-PARTY-NOTICES.txt";
 const flat = (name: string) => name.replace("assets/native/", "");
 
 // Older candidates ship a single CLI. Use the same set for the notarization
@@ -60,12 +61,26 @@ export function checkVmmEvidence(opts: {
   readonly nativeChecksums: Uint8Array;
   readonly signingChecksums: Uint8Array;
   readonly receipt: Uint8Array;
+  readonly readRecord?: (name: string) => Uint8Array;
 }): void {
+  // Earlier ZIPs predate both records. A partial pair must fail the same
+  // exact-inventory check as a missing native binary.
+  const records = Buffer.from(opts.nativeChecksums).includes("  LICENSE")
+    ? ["LICENSE", NOTICES]
+    : [];
   const native = checksums(opts.nativeChecksums, [
     ...NATIVE,
     SIGNING_MANIFEST,
     RECEIPT,
+    ...records,
   ]);
+  for (const name of records) {
+    const bytes = opts.readRecord?.(name);
+    requireThat(
+      bytes?.length && hash(bytes) === native[name],
+      `Missing or changed VMM evidence: ${name}`
+    );
+  }
   requireThat(
     hash(opts.receipt) === native[RECEIPT] &&
       hash(opts.signingChecksums) === native[SIGNING_MANIFEST],
@@ -104,7 +119,7 @@ export function compareEvidence(
   sha256: string
 ) {
   // Pin the bytes before unzip opens the ZIP by name. Never extract a member
-  // to a path from the archive. Only read the three bounded records.
+  // to a path from the archive. Only read the bounded evidence records.
   const bytes = readPinnedArchive(resolve(evidence), sha256);
   const scratch = mkdtempSync(join(tmpdir(), "hack-vmm-proof-"));
   try {
@@ -113,7 +128,7 @@ export function compareEvidence(
     const read = (name: string) =>
       execFileSync("/usr/bin/unzip", ["-p", zip, name], {
         env: { PATH: "/usr/bin:/bin" },
-        maxBuffer: 64 * 1024,
+        maxBuffer: name === NOTICES ? 1024 * 1024 : 64 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 10_000,
       });
@@ -122,6 +137,7 @@ export function compareEvidence(
       nativeChecksums: read("SHA256SUMS"),
       signingChecksums: read(SIGNING_MANIFEST),
       receipt: read(RECEIPT),
+      readRecord: read,
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });

@@ -28,7 +28,7 @@ function checkStableReleaseAssets(opts: { dir: string; version: string }) {
 
 const version = "0.0.0-fixture";
 
-async function publishFolder(): Promise<string> {
+async function publishFolder(corrupt?: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "hack-release-assets-test-"));
   for (const target of STABLE_ARCHIVE_TARGETS) {
     await writeFile(
@@ -36,11 +36,17 @@ async function publishFolder(): Promise<string> {
       `archive for ${target}\n`
     );
   }
-  await writeFile(join(dir, SOURCE_ASSET), "fixture sources");
+  await writeFile(
+    join(dir, SOURCE_ASSET),
+    corrupt === SOURCE_ASSET ? "stale" : "fixture sources"
+  );
   const files = [
     { name: "LICENSE", data: await Bun.file("LICENSE").bytes() },
-    { name: NOTICES, data: Buffer.from("fixture notices") },
-  ];
+    {
+      name: NOTICES,
+      data: Buffer.from(corrupt === NOTICES ? "stale" : "fixture notices"),
+    },
+  ].filter((file) => corrupt !== "LICENSE" || file.name !== "LICENSE");
   const tar = writeTar(
     files.map(({ name, data }) => ({
       path: `hack-${version}-release/${name}`,
@@ -86,6 +92,21 @@ test.each([
     await rm(join(dir, name));
     await expect(checkStableReleaseAssets({ dir, version })).rejects.toThrow(
       message
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "LICENSE",
+  NOTICES,
+  SOURCE_ASSET,
+])("rejects missing or stale %s even when installer hashes match", async (name) => {
+  const dir = await publishFolder(name);
+  try {
+    await expect(checkStableReleaseAssets({ dir, version })).rejects.toThrow(
+      name
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

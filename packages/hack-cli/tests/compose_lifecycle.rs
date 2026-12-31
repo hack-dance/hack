@@ -921,11 +921,6 @@ fn attached_dispatch_releases_locks_and_cannot_publish_over_a_successor() {
                             */foreground-env.*.override.yml) cmp "$path" .internal/compose.env.override.yml || exit 84;echo "$path" > "$HOME/alias";;
                         esac
                     done
-                    i=0;while test "$i" -lt 200;do
-                        i=$((i+1))
-                        if test ! -f .internal/compose.env.override.yml.lock && test -z "$(ls "$HOME/state/autostart-locks")";then break;fi
-                        sleep .01
-                    done
                     echo 'web  | {'
                     echo 'db  | early'
                     echo 'web  |   "ok":true'
@@ -958,16 +953,21 @@ fn attached_dispatch_releases_locks_and_cannot_publish_over_a_successor() {
         let alias = fs::read_to_string(f.path.join("alias")).unwrap();
         let content = fs::read_to_string(alias.trim()).unwrap();
         assert!(content.contains("HACK_ENV_2BCFA4B3E028_MODE") && !content.contains("requested"));
-        assert_eq!(
-            fs::read_dir(f.path.join("state/autostart-locks"))
-                .unwrap()
-                .count(),
-            0
-        );
+        // Receipt updates briefly reacquire admission after startup. Observe
+        // release while the attached client is still blocked on its input.
+        let overlay = f.path.join(".hack/.internal/compose.env.override.yml.lock");
+        let admission = f.path.join("state/autostart-locks");
+        let release_by = deadline.min(Instant::now() + Duration::from_secs(2));
+        while overlay.try_exists().unwrap() || fs::read_dir(&admission).unwrap().next().is_some() {
+            assert!(
+                Instant::now() < release_by,
+                "attached startup locks still held"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(
-            !f.path
-                .join(".hack/.internal/compose.env.override.yml.lock")
-                .exists()
+            child.try_wait().unwrap().is_none(),
+            "attached client exited"
         );
         if signal == 0 {
             use std::io::Write;

@@ -42,7 +42,7 @@ interface Input {
   notice?: string;
 }
 
-function inputs(): Input[] {
+export function inputs(): Input[] {
   return readFileSync(join(directory, lock), "utf8")
     .trim()
     .split("\n")
@@ -182,7 +182,7 @@ export function sourceArchive(files: ReadonlyMap<string, Uint8Array>) {
   return writeTar(entries, 0);
 }
 
-function fetchInput(pin: Input, cache: string) {
+function downloadInput(pin: Input, cache: string) {
   const path = join(cache, pin.name);
   const result = Bun.spawnSync(
     [
@@ -213,18 +213,30 @@ function fetchInput(pin: Input, cache: string) {
   return path;
 }
 
+/** Aports archives must be available offline. Keep the upstream URLs for notices. */
+export function fetchInput(
+  pin: Input,
+  download: (pin: Input) => string,
+  vendored = join(directory, "native-sources")
+) {
+  const path = pin.name.endsWith(".aports.tar.gz")
+    ? join(vendored, pin.name)
+    : download(pin);
+  const bytes = readFileSync(path);
+  checkDigest(pin.name, bytes, pin.sha256);
+  return { path, bytes };
+}
+
 export function assembleSources(
   root: string,
-  resolveInput: (pin: Input) => string,
+  download: (pin: Input) => string,
   firmwareDir: string
 ) {
   const pins = inputs();
   const files = new Map<string, Uint8Array>();
   const texts = [inventory(root, pins)];
   for (const pin of pins) {
-    const path = resolveInput(pin);
-    const bytes = readFileSync(path);
-    checkDigest(pin.name, bytes, pin.sha256);
+    const { path, bytes } = fetchInput(pin, download);
     files.set(pin.name, bytes);
     if (pin.name.endsWith(".txt")) {
       texts.push(pin.name, bytes.toString());
@@ -304,7 +316,7 @@ export function buildNativeSources(bundle: string, output: string) {
   try {
     const { notices, archive } = assembleSources(
       bundle,
-      (pin) => fetchInput(pin, cache),
+      (pin) => downloadInput(pin, cache),
       firmwareDir
     );
     const source = join(output, SOURCE_ASSET);

@@ -9,7 +9,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   NATIVE_STORAGE_TOOL_FILE,
   NATIVE_STORAGE_TOOL_MANIFEST,
@@ -52,6 +52,11 @@ import {
   requireReleasePlatforms,
 } from "./installer/release-platforms.ts";
 
+import {
+  SOURCE_ASSET,
+  verifyNativeSources,
+  verifyPreviewFirmware,
+} from "./native-release-sources.ts";
 import { publishDraft, releaseClient } from "./prerelease-publish.ts";
 
 export const PRERELEASE_ENVIRONMENT = "v5-prerelease";
@@ -1652,6 +1657,26 @@ export function githubApi(): Api {
   return workflowReleaseClient().get;
 }
 
+/** Preserve the exact installer payload and single-line macOS SHA256SUMS. */
+export async function stagePrereleaseSources(opts: {
+  temp: string;
+  output: string;
+  pins?: Parameters<typeof verifyNativeSources>[0]["pins"];
+}) {
+  if (!isAbsolute(opts.temp)) {
+    throw new Error("Publishing requires an absolute RUNNER_TEMP");
+  }
+  const sources = join(opts.temp, "sources");
+  const source = join(opts.output, SOURCE_ASSET);
+  await copyFile(join(sources, SOURCE_ASSET), source);
+  verifyNativeSources({
+    source,
+    bundle: join(sources, "vmm"),
+    pins: opts.pins,
+  });
+  return SOURCE_ASSET;
+}
+
 async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
   if (!plan.publish || env("GITHUB_RUN_ATTEMPT") !== "1") {
     throw new Error(
@@ -1670,6 +1695,11 @@ async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
   if (publish) {
     const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
     await verifyReleaseAssets({ plan, output, linux: true });
+    verifyPreviewFirmware(join(output, plan.archive));
+    const source = await stagePrereleaseSources({
+      temp: env("RUNNER_TEMP"),
+      output,
+    });
     const desktop = env("HACK_PRERELEASE_DESKTOP_ASSETS");
     const downloads = await desktopReleaseAssets({
       root: desktop,
@@ -1684,7 +1714,7 @@ async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
       sha: plan.source_revision,
       title: `Hack ${plan.version}`,
       notes: prereleaseNotes(plan),
-      names: [...releaseAssets(plan), ...downloads],
+      names: [...releaseAssets(plan), source, ...downloads],
       output,
     });
   }
@@ -1737,6 +1767,7 @@ async function main() {
       output: resolve(env("HACK_PRERELEASE_OUTPUT")),
       linux: resolve(env("HACK_PRERELEASE_LINUX_ASSETS")),
     });
+    verifyPreviewFirmware(resolve(env("HACK_PRERELEASE_OUTPUT"), plan.archive));
   } else if (mode === "package-linux") {
     const platform = hostBundlePlatform();
     if (platform === null || !composeOnly(platform)) {

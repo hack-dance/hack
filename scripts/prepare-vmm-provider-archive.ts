@@ -43,7 +43,7 @@ export interface PinnedVmmProviderSource {
 
 /**
  * Pinned release base archive published by Hack (`provider-smolvm-1.35.4-hack.1`)
- * that supplies the SHA-256-pinned Apple Silicon `libkrunfw.5.dylib` (ABI 5),
+ * that supplies the development SHA-256-pinned Apple Silicon `libkrunfw.5.dylib` (ABI 5),
  * Alpine `agent-rootfs/`, and compressed ext4 disk templates.
  *
  * `libkrun.dylib` is NEVER copied from this archive: `prepareVmmProviderArchive`
@@ -307,7 +307,25 @@ function assertPinnedSourceMatchesRecipe(
   }
 }
 
+function buildFirmware(input: string, workDir: string): string {
+  const dest = join(workDir, "libkrunfw.5.dylib");
+  const script = join(
+    import.meta.dir,
+    "../packages/runtime-core/provider-patches/firmware/build-macos.sh"
+  );
+  const result = Bun.spawnSync(["/bin/bash", script, input, dest], {
+    stderr: "inherit",
+    timeout: 180_000,
+  });
+  if (result.exitCode !== 0) {
+    throw new Error("Unable to build libkrunfw from the verified Linux output");
+  }
+  assertRegularFile(dest, "Source-built libkrunfw");
+  return dest;
+}
+
 export async function prepareVmmProviderArchive(opts: {
+  readonly firmwareDir?: string;
   readonly agentPath: string;
   readonly outDir: string;
   readonly sourceArchive?: string;
@@ -389,8 +407,12 @@ export async function prepareVmmProviderArchive(opts: {
     return buildArchive({
       outDir: opts.outDir,
       recipePath: opts.recipePath,
-      libkrunfwPath: verifiedPaths.libkrunfw,
-      libkrunfwProvenance: "pinned_binary",
+      // Local builds retain the pinned provider by default. Release jobs pass
+      // the verified kernel source and fail if it cannot be compiled.
+      libkrunfwPath: opts.firmwareDir
+        ? buildFirmware(opts.firmwareDir, workDir)
+        : verifiedPaths.libkrunfw,
+      libkrunfwProvenance: opts.firmwareDir ? "source_build" : "pinned_binary",
       agentPath: opts.agentPath,
       agentRootfsPath,
       storageTemplatePath: verifiedPaths.storageTemplate,
@@ -464,7 +486,10 @@ export function parsePrepareArgs(argv: readonly string[]) {
 
 if (import.meta.main) {
   const args = parsePrepareArgs(Bun.argv.slice(2));
-  const result = await prepareVmmProviderArchive(args);
+  const result = await prepareVmmProviderArchive({
+    ...args,
+    firmwareDir: process.env.HACK_VMM_FIRMWARE_DIR,
+  });
   process.stdout.write(
     `${JSON.stringify({
       archivePath: result.archivePath,

@@ -54,7 +54,8 @@ test("desktop publication waits for independent CLI qualification in both channe
       permissions: Record<string, string>;
     };
   const release = await workflow("release");
-  expect(release.jobs.build?.needs).toBe("plan-stable");
+  expect(release.jobs.build?.needs).toEqual(["plan-stable", "firmware"]);
+  expect(release.jobs.firmware?.needs).toBe("plan-stable");
   expect(release.jobs.desktop?.needs).toBe("plan-stable");
   expect(release.jobs["create-release"]?.needs).toEqual([
     "plan-stable",

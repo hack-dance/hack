@@ -61,6 +61,15 @@ Flags:
 - `--skip-tests`: skip `bun test`
 - `--no-clean`: keep existing release dir
 
+For `--native-bundle=<dir>` on Apple Silicon, first follow the
+[firmware recipe](packages/runtime-core/provider-patches/firmware/README.md).
+Set `HACK_VMM_FIRMWARE_DIR` to the absolute Linux output directory containing
+`kernel.config` and `kernel.c` for both the Native build and release packaging.
+Packaging checks the kernel against the reviewed source build and emits
+`hack-native-sources.tar` alongside the downloads. A local development build
+can still use the pinned binary when you omit this variable. That bundle
+does not qualify for release.
+
 ## Stable release rehearsal
 
 The **Stable Release Rehearsal** workflow builds packages on Linux x64, Linux

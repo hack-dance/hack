@@ -168,8 +168,11 @@ architecture, and packaging accepts exactly the files and order it checksums.
 
 ### Release metadata files
 
-A release with Linux assets has twelve assets, including two release metadata
-files. Each archive also contains its own metadata file.
+A release with Linux assets includes two release metadata files. Each CLI
+archive also contains its own metadata file. Releases after `5.0.0-next.41`
+include [the Native source archive](../../packages/runtime-core/provider-patches/firmware/README.md)
+as a separate download, `hack-native-sources.tar`. This keeps the installer
+archive and the checksum format compatible with older managers.
 
 | Asset | What it says | Who reads it |
 | --- | --- | --- |

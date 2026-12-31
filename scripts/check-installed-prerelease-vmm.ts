@@ -17,6 +17,7 @@ import {
 import {
   archiveEntries,
   checksums,
+  compareCandidateVersions,
   digest,
   hash,
   parseJson,
@@ -44,6 +45,7 @@ const NATIVE = [
 ];
 const SIGNING_MANIFEST = "notarized-binaries.sha256";
 const RECEIPT = "notarization.json";
+const NOTICES = "THIRD-PARTY-NOTICES.txt";
 const flat = (name: string) => name.replace("assets/native/", "");
 
 // Older candidates ship a single CLI. Use the same set for the notarization
@@ -56,16 +58,33 @@ function signedExecutables(payload: readonly string[]) {
 
 /** Older managers accept bundles with no VMM group. A VM qualification cannot. */
 export function checkVmmEvidence(opts: {
+  readonly version: string;
   readonly installed: Readonly<Record<string, string>>;
   readonly nativeChecksums: Uint8Array;
   readonly signingChecksums: Uint8Array;
   readonly receipt: Uint8Array;
+  readonly readRecord?: (name: string) => Uint8Array;
 }): void {
+  // Only published releases through .41 may omit both records. A partial
+  // pair must fail even when checking a legacy release.
+  const legacy = compareCandidateVersions(opts.version, "5.0.0-next.41") <= 0;
+  const records =
+    legacy && !Buffer.from(opts.nativeChecksums).includes("  LICENSE")
+      ? []
+      : ["LICENSE", NOTICES];
   const native = checksums(opts.nativeChecksums, [
     ...NATIVE,
     SIGNING_MANIFEST,
     RECEIPT,
+    ...records,
   ]);
+  for (const name of records) {
+    const bytes = opts.readRecord?.(name);
+    requireThat(
+      bytes?.length && hash(bytes) === native[name],
+      `Missing or changed VMM evidence: ${name}`
+    );
+  }
   requireThat(
     hash(opts.receipt) === native[RECEIPT] &&
       hash(opts.signingChecksums) === native[SIGNING_MANIFEST],
@@ -101,10 +120,11 @@ export function checkVmmEvidence(opts: {
 export function compareEvidence(
   installed: Readonly<Record<string, string>>,
   evidence: string,
-  sha256: string
+  sha256: string,
+  version: string
 ) {
   // Pin the bytes before unzip opens the ZIP by name. Never extract a member
-  // to a path from the archive. Only read the three bounded records.
+  // to a path from the archive. Only read the bounded evidence records.
   const bytes = readPinnedArchive(resolve(evidence), sha256);
   const scratch = mkdtempSync(join(tmpdir(), "hack-vmm-proof-"));
   try {
@@ -113,15 +133,17 @@ export function compareEvidence(
     const read = (name: string) =>
       execFileSync("/usr/bin/unzip", ["-p", zip, name], {
         env: { PATH: "/usr/bin:/bin" },
-        maxBuffer: 64 * 1024,
+        maxBuffer: name === NOTICES ? 1024 * 1024 : 64 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 10_000,
       });
     checkVmmEvidence({
+      version,
       installed,
       nativeChecksums: read("SHA256SUMS"),
       signingChecksums: read(SIGNING_MANIFEST),
       receipt: read(RECEIPT),
+      readRecord: read,
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -233,7 +255,7 @@ export function checkInstalledPrereleaseVmm(args: string[]) {
       name === "SHA256SUMS" ? digest(join(directory, name)) : manifest[name];
     requireThat(hash(bytes) === expected, `Archive mismatch: ${name}`);
   }
-  compareEvidence(manifest, evidence, evidenceSha);
+  compareEvidence(manifest, evidence, evidenceSha, version);
   verifyDeveloperId(directory);
   console.log(
     JSON.stringify({

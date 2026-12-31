@@ -11,7 +11,7 @@ directory `hack-vmm-provider-0.1.0-darwin-arm64`, release tag
 `provider-hack-vmm-0.1.0`) contains only:
 
 - `lib/libkrun.dylib` (built from `smol-machines/libkrun` commit `477593c9e2cc4aaac3effa228244aaf4ab6f6970` plus the patches in this directory, `--package libkrun --features blk --features net`)
-- `lib/libkrunfw.5.dylib` (ABI 5; currently retained as a SHA-256-pinned binary — see [Firmware provenance and remaining gap](#firmware-provenance-and-remaining-gap))
+- `lib/libkrunfw.5.dylib` (ABI 5, see [Firmware provenance](#firmware-provenance))
 - `lib/libkrunfw.dylib` (symlink to `libkrunfw.5.dylib`)
 - `bin/hack-vm-agent` (static `aarch64-unknown-linux-musl` binary from `packages/hack-vm-agent`)
 - `checksums.txt`
@@ -100,13 +100,10 @@ deterministically (sorted paths, normalized ownership and fixed `mtime`, no
 extended attributes, deterministic gzip) and verifies the resulting archive
 against `checksums.txt`, expected entries, and `forbidden_entries`.
 
-Release and candidate builds invoke `scripts/prepare-vmm-provider-archive.ts`,
-which acquires and SHA-256-verifies only `libkrunfw.5.dylib` and the pinned
-guest inputs (`agent-rootfs/`, `storage-template.ext4.zst`,
-`overlay-template.ext4.zst`) from `provider-smolvm-1.35.4-hack.1` — never
-copying prebuilt `libkrun.dylib` — and delegates to `buildVmmProviderArchive` in
-source mode so `libkrun.dylib` is always compiled from pinned source plus the
-committed patch. Pass `--libkrun-repository` (or `HACK_VMM_LIBKRUN_REPOSITORY`)
+`scripts/prepare-vmm-provider-archive.ts` checks the SHA-256 of the base
+archive (`provider-smolvm-1.35.4-hack.1`) and the pinned firmware and disk
+templates. It uses the base guest and templates for both builds. It builds
+`libkrun.dylib` from the pinned source and committed patch. Pass `--libkrun-repository` (or `HACK_VMM_LIBKRUN_REPOSITORY`)
 for an offline git mirror and `--source-archive` (or
 `HACK_VMM_PROVIDER_SOURCE_ARCHIVE`) for a local copy of the pinned base archive.
 
@@ -116,31 +113,25 @@ Keep `-Cstrip=none` because stripping the linked library can break the
 alignment that the macOS loader requires. The host path check still runs
 on the finished library.
 
-## Firmware provenance and remaining gap
+## Firmware provenance
 
-`libkrun` (`477593c9e2cc4aaac3effa228244aaf4ab6f6970`) and `hack-vmm` require
-`libkrunfw.5.dylib` (ABI 5, exporting `krunfw_get_kernel`). The upstream
-`smol-machines/smolvm@v1.35.4` release's `lib/libkrun.provenance` cites
-`smol-machines/libkrunfw` (`cb2901f882a30f923da88e8310006d3ea5a71f79`,
-`FULL_VERSION = 5.5.0`, Linux `6.18.60`), whose macOS Makefile invokes
-`./build_on_krunvm.sh` (a Linux-guest kernel build). Hack has not independently
-reproduced `libkrunfw.5.dylib` from that source commit, and macOS release
-runners do not yet have a reproducible `libkrunfw` source pipeline.
+For a release, the [firmware build](firmware/README.md) cross-compiles the
+ARM64 kernel on Linux. The Mac job checks the generated C and build config,
+then builds `libkrunfw.5.dylib` (ABI 5, exporting `krunfw_get_kernel`).
+Set `HACK_VMM_FIRMWARE_DIR` to the directory with `kernel.c` and
+`kernel.config` when reproducing this path. An input failure stops the
+build. The provider records `source_build` and the kernel payload digest.
+The release checks this digest again in the distributed archive.
 
-Rather than claiming `libkrunfw` is built from source or that source
-correspondence has been verified, `hack-vmm.json` and `build-info.json`
-explicitly record `libkrunfw.provenance = "pinned_binary"`
-(`built_from_source = false`,
-`correspondence = "unverified_upstream_provenance_record"`) with the exact
-pinned archive, member digest
-(`33f12be46065231ebaae6f03afd2926a5911b3deec17de2ec4bd9bc8618ad3f6`), upstream
-reference commit, and remaining gap. In `prepare-vmm-provider-archive.ts`
-(invoked by `scripts/build-native-candidate.sh`), `libkrun.dylib` is recorded as
-`source_build`, `libkrunfw.5.dylib` is recorded as `pinned_binary`, and
-`hack-vm-agent` (compiled earlier by `scripts/build-native-candidate.sh` and
-passed via `--agent`) is recorded as `staged_input` (direct
-`build-vmm-provider-archive.ts` invocations without `--agent` compile it in
-process and record `agent.provenance = "source_build"`).
+Local development builds without that directory can use the original
+binary in `hack-vmm.json`. Its `pinned_binary` record captures the
+upstream reference and member digest. The original binary (including
+the one used in the .41 preview) has different kernel bytes. Neither
+the release recipe nor these new checks establish its source correspondence.
+
+The build record also identifies `libkrun` as `source_build` and the
+previously compiled `hack-vm-agent` as `staged_input`. The standalone
+archive builder can compile the agent itself and record `source_build`.
 
 Two clean builds with the same inputs produce the same SHA-256. The inputs are the
 `libkrun` commit, patches, `libkrunfw.5.dylib`, `hack-vm-agent`, Rust toolchain,
@@ -158,3 +149,36 @@ digest locally, select the pinned Xcode via `DEVELOPER_DIR`.
 4. Qualify the updated archive on an Apple Silicon Mac (see the
    [runtime README](../README.md)) before publishing the release asset under the
    `provider-hack-vmm-*` prerelease tag namespace.
+
+## Native notices and source downloads
+
+The stable Apple Silicon archive and the retained preview VMM bundle carry
+`THIRD-PARTY-NOTICES.txt` beside `LICENSE`. The separate release asset
+`hack-native-sources.tar` includes those notices, the provider recipe and
+libkrun patch, public source archives, Alpine build recipes with patches,
+distfiles and license texts. The preview installer keeps its fixed payload
+and single-archive checksum format. Docker, Caddy, BuildKit, Buildx and
+the network tools in `provider-pins.json` are separate downloads.
+
+The notices preserve the guest's historical `blkid` package label, identify
+the [subsequent Alpine correction](https://github.com/alpinelinux/aports/commit/4ef340e38d3a885262fa916eb8ff18737663704b)
+and point to the command header and the separate library license in the
+included util-linux sources. Review those records before distribution.
+
+For the pinned provider, read-only `debugfs` listings of `/` and
+`/lost+found` on sparse copies of both ext4 templates showed only an
+empty `lost+found`. Inode 12 is the ext4 orphan file. The storage and
+overlay images are logically 20 GiB and 10 GiB respectively. Repeat this
+inspection when either template digest changes.
+
+To check a new pin, set `HACK_VMM_FIRMWARE_DIR` as above. Use a
+scratch copy of the matching staged VMM bundle and run
+`bun scripts/native-release-sources.ts <bundle> <output-directory>`.
+The script reads the guest APK database and matches each origin to the
+aports revision recorded by apk. For Alpine 3.24.4, 68 packages map to
+26 recipes. Check every external distfile against its APKBUILD SHA-512
+before changing `native-sources.lock`. Each row stores SHA-256, archive
+filename, URL and an optional upstream notice member. Inspect the generated
+notices and unpack the source tar into an empty directory. Run
+`shasum -a 256 -c SHA256SUMS` there. Review both output digests in
+`scripts/native-release-sources.ts` independently of the generated manifest.

@@ -1958,6 +1958,7 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
   expect(Object.keys(workflow.jobs)).toEqual([
     "plan",
     "build-linux",
+    "firmware",
     "build",
     "desktop",
     "publish",
@@ -2010,10 +2011,13 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
 
   // The macOS job waits for both architectures and packages them in the step
   // that renders every checksum file and the installer.
-  expect(mac.needs).toEqual(["plan", "build-linux"]);
+  expect(mac.needs).toEqual(["plan", "build-linux", "firmware"]);
+  expect(workflow.jobs.firmware?.needs).toBe("plan");
   expect(mac["runs-on"]).toBe("macos-15");
-  const fetched = mac.steps.findIndex((step) =>
-    step.uses?.startsWith("actions/download-artifact@")
+  const fetched = mac.steps.findIndex(
+    (step) =>
+      step.uses?.startsWith("actions/download-artifact@") &&
+      step.with?.["merge-multiple"] === true
   );
   const packaged = mac.steps.findIndex((step) =>
     (step.run ?? "").includes("scripts/prerelease-plan.ts package")

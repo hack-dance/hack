@@ -5,6 +5,14 @@ separately. The first compares the bytes installed by the channel manager with
 the signed build. The second proves that a project actually used those bytes and
 kept its data. A successful source build cannot substitute for either result.
 
+For releases after `5.0.0-next.41`, require both `LICENSE` and
+`THIRD-PARTY-NOTICES.txt` in the signed VMM evidence. Verify the
+[firmware inputs](../../packages/runtime-core/provider-patches/firmware/README.md)
+in `hack-native-sources.tar`. Check the kernel payload in both the signed
+installer archive and the retained VMM bundle. After installation, compare
+the complete signed library with the archive. Keep a working previous
+installation for the rollback check.
+
 ## Collect the release inputs
 
 Use a successful prerelease build for the intended full commit. Match the run,
@@ -63,7 +71,9 @@ Require the expected selection and CLI version. The check compares the complete
 archive, installation modes and file inventory. It requires the eight native
 files even when the manager would accept an older bundle without them. It
 checks the signed binary digests, Developer ID signatures, the hypervisor
-entitlement and the retained Apple submission result. The release pins and
+entitlement and the retained Apple submission result. For VMM artifacts with
+notice records, it verifies both `LICENSE` and `THIRD-PARTY-NOTICES.txt` against
+the pinned ZIP manifest. Older manifests omit both files. The release pins and
 workflow identity establish the origin of those records. The check does not
 query Apple or establish the build provenance of the libraries.
 

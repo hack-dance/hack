@@ -20,6 +20,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  SOURCE_ASSET,
+  verifyNativeSources,
+} from "../native-release-sources.ts";
+import {
   STABLE_ARCHIVE_TARGETS,
   type StableArchiveTarget,
   stableArchiveName,
@@ -113,24 +117,36 @@ async function checkTamperRefusal(opts: {
 
 /**
  * The folder holds exactly the four archives, the four installers and the
- * checksum file; the checksum file and every installer carry each archive's
+ * native source asset and checksum file; the checksum file and every installer carry each archive's
  * real digest; and the installer refuses a changed archive for this host.
  */
 export async function checkStableReleaseAssets(opts: {
   readonly dir: string;
   readonly version: string;
+  readonly pins?: Parameters<typeof verifyNativeSources>[0]["pins"];
 }): Promise<{ readonly files: readonly string[]; readonly tamper: boolean }> {
   const archives = STABLE_ARCHIVE_TARGETS.map((target) =>
     stableArchiveName(opts.version, target)
   );
   const sums = stableChecksumAssetName(opts.version);
-  const expected = [...archives, ...INSTALLERS(opts.version), sums].sort();
+  const expected = [
+    ...archives,
+    ...INSTALLERS(opts.version),
+    SOURCE_ASSET,
+    sums,
+  ].sort();
   const found = (await readdir(opts.dir)).sort();
   const missing = expected.filter((name) => !found.includes(name));
   const extra = found.filter((name) => !expected.includes(name));
   requireThat(missing.length === 0, `missing ${missing.join(", ")}`);
   requireThat(extra.length === 0, `unexpected ${extra.join(", ")}`);
 
+  verifyNativeSources({
+    source: join(opts.dir, SOURCE_ASSET),
+    bundle: join(opts.dir, stableArchiveName(opts.version, "darwin-arm64")),
+    stableVersion: opts.version,
+    pins: opts.pins,
+  });
   const lines: string[] = [];
   const digests = new Map<string, string>();
   for (const name of archives) {

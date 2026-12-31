@@ -85,10 +85,44 @@ function releaseEvidence(
       "",
     ].join("\n")
   );
-  return { installed, nativeChecksums, signingChecksums, receipt };
+  return {
+    version: "5.0.0-next.41",
+    installed,
+    nativeChecksums,
+    signingChecksums,
+    receipt,
+  };
 }
 
 describe("installed VMM release evidence", () => {
+  test("checks both notice records while accepting legacy VMM manifests", () => {
+    const proof = releaseEvidence();
+    checkVmmEvidence(proof);
+    for (const version of ["5.0.0-next.42", "5.0.1-next.1", "5.1.0-next.1"]) {
+      expect(() => checkVmmEvidence({ ...proof, version })).toThrow();
+    }
+    const files = new Map([
+      ["LICENSE", Buffer.from("license")],
+      ["THIRD-PARTY-NOTICES.txt", Buffer.alloc(290_000, 65)],
+    ]);
+    const lines = [...files].map(([name, data]) => `${hash(data)}  ${name}\n`);
+    const check = (entries: string[]) =>
+      checkVmmEvidence({
+        ...proof,
+        version: "5.0.0-next.42",
+        nativeChecksums: Buffer.from(
+          proof.nativeChecksums.toString() + entries.join("")
+        ),
+        readRecord: (name) => files.get(name) ?? Buffer.alloc(0),
+      });
+    check(lines);
+    for (const line of lines) {
+      expect(() => check([line])).toThrow();
+    }
+    files.set("LICENSE", Buffer.from("changed"));
+    expect(() => check(lines)).toThrow("changed VMM evidence: LICENSE");
+  });
+
   test("the companion is required in signing evidence only when installed", () => {
     const old = releaseEvidence(undefined, undefined, true);
     expect(() => checkVmmEvidence(old)).not.toThrow();
@@ -191,8 +225,14 @@ describe("installed VMM release evidence", () => {
     () => {
       const proof = releaseEvidence();
       const root = scratch();
+      const license = Buffer.from("license");
+      const notices = Buffer.alloc(290_000, 65);
       const records = Object.entries({
-        SHA256SUMS: proof.nativeChecksums,
+        SHA256SUMS: Buffer.from(
+          `${proof.nativeChecksums}${hash(license)}  LICENSE\n${hash(notices)}  THIRD-PARTY-NOTICES.txt\n`
+        ),
+        LICENSE: license,
+        "THIRD-PARTY-NOTICES.txt": notices,
         "notarized-binaries.sha256": proof.signingChecksums,
         "notarization.json": proof.receipt,
       }).map(([name, content]) => {
@@ -214,15 +254,23 @@ describe("installed VMM release evidence", () => {
         return zip;
       };
       const full = pack("full.zip", records);
-      const partial = pack("partial.zip", records.slice(0, 2));
+      const partial = pack(
+        "partial.zip",
+        records.filter((path) => !path.endsWith("THIRD-PARTY-NOTICES.txt"))
+      );
       expect(() =>
-        compareEvidence(proof.installed, full, digest(full))
+        compareEvidence(proof.installed, full, digest(full), "5.0.0-next.42")
       ).not.toThrow();
       expect(() =>
-        compareEvidence(proof.installed, full, digest(partial))
+        compareEvidence(proof.installed, full, digest(partial), "5.0.0-next.42")
       ).toThrow("Archive checksum");
       expect(() =>
-        compareEvidence(proof.installed, partial, digest(partial))
+        compareEvidence(
+          proof.installed,
+          partial,
+          digest(partial),
+          "5.0.0-next.42"
+        )
       ).toThrow();
     }
   );
@@ -529,7 +577,7 @@ assert set(mod.VMM_SIGNED) == {"hack-vmm", "hack-image-store", "libkrun.dylib", 
 assert {"hack-vmm", "hack-image-store", "hack-vm-agent"}.issubset(mod.EXECUTABLES)
 print("OK")
 `;
-    const res = spawnSyncBounded(["python3", "-c", script], {
+    const res = spawnSyncBounded(["python3", "-I", "-B", "-c", script], {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

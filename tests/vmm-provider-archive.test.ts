@@ -512,7 +512,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         "../packages/runtime-core/provider-patches/firmware/build-macos.sh"
       );
       const check = (input: string, error: string) => {
-        const result = Bun.spawnSync(["/bin/bash", script, input, dest]);
+        const result = spawnSyncBounded(["/bin/bash", script, input, dest]);
         expect(result.exitCode).toBe(1);
         expect(result.stderr.toString()).toContain(error);
         expect(existsSync(dest)).toBe(false);

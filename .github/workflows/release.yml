@@ -180,8 +180,7 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
   plan-stable:
-    # Also plans stable-dry-run, so build has one upstream job and the publish
-    # jobs below never sit behind a skipped one.
+    # Also plans stable-dry-run so both the firmware and CLI build use its revision.
     if: ${{ github.event_name == 'push' || inputs.channel == 'stable' || inputs.channel == 'stable-dry-run' }}
     runs-on: ubuntu-24.04
     permissions:
@@ -242,8 +241,16 @@ jobs:
       APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
-  build:
+  firmware:
     needs: plan-stable
+    permissions:
+      contents: read
+    uses: ./.github/workflows/native-firmware.yml
+    with:
+      revision: ${{ needs.plan-stable.outputs.revision }}
+
+  build:
+    needs: [plan-stable, firmware]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -281,8 +288,16 @@ jobs:
       - name: Install native guest toolchain
         if: matrix.os == 'macos-15'
         run: rustup target add aarch64-unknown-linux-musl
+      - name: Download the matching Linux kernel source
+        if: matrix.os == 'macos-15'
+        uses: actions/download-artifact@v4
+        with:
+          name: native-firmware-${{ needs.plan-stable.outputs.revision }}
+          path: ${{ runner.temp }}/firmware
       - name: Build the native runtime
         if: matrix.os == 'macos-15'
+        env:
+          HACK_VMM_FIRMWARE_DIR: ${{ runner.temp }}/firmware
         run: |
           set -euo pipefail
           scripts/build-native-candidate.sh "$RUNNER_TEMP/stable-native" --runtime-only --with-vmm
@@ -292,6 +307,7 @@ jobs:
       - name: Build the Apple Silicon release with the native runtime
         if: matrix.os == 'macos-15'
         env:
+          HACK_VMM_FIRMWARE_DIR: ${{ runner.temp }}/firmware
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: bun run build:release "--version=$RELEASE_VERSION" --skip-tests "--native-bundle=$RUNNER_TEMP/stable-native"
       - name: Sign and notarize the Apple Silicon release
@@ -341,6 +357,9 @@ jobs:
           # The installers are rendered once, in create-release, from all four archives.
           mkdir "$RUNNER_TEMP/cli"
           cp dist/release/hack-"$RELEASE_VERSION"-*.tar.gz "$RUNNER_TEMP/cli/"
+      - name: Stage the native source asset
+        if: matrix.os == 'macos-15'
+        run: cp dist/release/hack-native-sources.tar "$RUNNER_TEMP/cli/"
       - uses: actions/upload-artifact@v4
         with:
           name: stable-cli-${{ matrix.os }}

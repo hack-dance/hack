@@ -18,6 +18,11 @@ import { buildLifecycleSupervisor } from "./build-lifecycle-supervisor.ts";
 import { buildRustCli } from "./build-rust-cli.ts";
 import { writeStableDownloadInstallers } from "./installer/stable-download.ts";
 
+import {
+  buildNativeSources,
+  releaseFirmwareDirectory,
+} from "./native-release-sources.ts";
+
 interface BuildArgs {
   readonly outDirRaw: string | null;
   readonly versionOverride: string | null;
@@ -77,6 +82,10 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
     (target.platform !== "darwin" || target.arch !== "arm64")
   ) {
     throw new Error("--native-bundle requires Apple Silicon macOS.");
+  }
+
+  if (args.nativeBundle) {
+    releaseFirmwareDirectory();
   }
 
   const releaseDirName = `hack-${version}-release`;
@@ -248,6 +257,7 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
       bundle: resolve(args.nativeBundle),
       releaseDir,
     });
+    buildNativeSources(releaseDir, releaseRoot);
   }
 
   const tarballPath = await writeReleaseArchive({

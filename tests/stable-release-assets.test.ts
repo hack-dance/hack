@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkStableReleaseAssets } from "../scripts/installer/check-stable-release-assets.ts";
+import { checkStableReleaseAssets as checkFolder } from "../scripts/installer/check-stable-release-assets.ts";
 import {
   STABLE_ARCHIVE_TARGETS,
   stableArchiveName,
@@ -10,9 +10,31 @@ import {
   writeStableDownloadInstallers,
 } from "../scripts/installer/stable-download.ts";
 
+import {
+  deterministicGzip,
+  writeTar,
+} from "../scripts/lib/deterministic-tar.ts";
+import {
+  FIRMWARE_LIBRARY,
+  NOTICES,
+  SOURCE_ASSET,
+} from "../scripts/native-release-sources.ts";
+import { fixtureFirmware } from "./helpers/firmware.ts";
+
+const sha = (text: string) =>
+  new Bun.CryptoHasher("sha256").update(text).digest("hex");
+const pins = {
+  archive: sha("fixture sources"),
+  notices: sha("fixture notices"),
+  payload: sha("fixture firmware"),
+};
+function checkStableReleaseAssets(opts: { dir: string; version: string }) {
+  return checkFolder({ ...opts, pins });
+}
+
 const version = "0.0.0-fixture";
 
-async function publishFolder(): Promise<string> {
+async function publishFolder(corrupt?: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "hack-release-assets-test-"));
   for (const target of STABLE_ARCHIVE_TARGETS) {
     await writeFile(
@@ -20,6 +42,36 @@ async function publishFolder(): Promise<string> {
       `archive for ${target}\n`
     );
   }
+  await writeFile(
+    join(dir, SOURCE_ASSET),
+    corrupt === SOURCE_ASSET ? "stale" : "fixture sources"
+  );
+  const files = [
+    { name: "LICENSE", data: await Bun.file("LICENSE").bytes() },
+    {
+      name: `assets/native/${FIRMWARE_LIBRARY}`,
+      data: fixtureFirmware(corrupt === FIRMWARE_LIBRARY ? "stale" : undefined),
+    },
+    {
+      name: NOTICES,
+      data: Buffer.from(corrupt === NOTICES ? "stale" : "fixture notices"),
+    },
+  ].filter((file) => corrupt !== "LICENSE" || file.name !== "LICENSE");
+  const tar = writeTar(
+    files.map(({ name, data }) => ({
+      path: `hack-${version}-release/${name}`,
+      data,
+      mode: 0o644,
+      mtime: 0,
+      linkname: "",
+      type: "file",
+    })),
+    0
+  );
+  await writeFile(
+    join(dir, stableArchiveName(version, "darwin-arm64")),
+    deterministicGzip(tar)
+  );
   await writeStableDownloadInstallers({ dir, version, requireAll: true });
   return dir;
 }
@@ -28,7 +80,7 @@ test("a rendered publish folder passes, and the installer refuses a changed host
   const dir = await publishFolder();
   try {
     const result = await checkStableReleaseAssets({ dir, version });
-    expect(result.files).toHaveLength(9);
+    expect(result.files).toHaveLength(10);
     // Every platform the suite runs on is a stable release target.
     expect(result.tamper).toBe(true);
   } finally {
@@ -37,6 +89,7 @@ test("a rendered publish folder passes, and the installer refuses a changed host
 });
 
 test.each([
+  ["missing source archive", SOURCE_ASSET, "missing hack-native-sources.tar"],
   ["a missing installer", "hack-install.sh", "missing hack-install.sh"],
   [
     "a missing checksum file",
@@ -49,6 +102,22 @@ test.each([
     await rm(join(dir, name));
     await expect(checkStableReleaseAssets({ dir, version })).rejects.toThrow(
       message
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "LICENSE",
+  FIRMWARE_LIBRARY,
+  NOTICES,
+  SOURCE_ASSET,
+])("rejects missing or stale %s even when installer hashes match", async (name) => {
+  const dir = await publishFolder(name);
+  try {
+    await expect(checkStableReleaseAssets({ dir, version })).rejects.toThrow(
+      name
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

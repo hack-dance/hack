@@ -39,6 +39,7 @@ import {
 } from "../scripts/prepare-vmm-provider-archive.ts";
 import { stageVmmLibraries } from "../scripts/stage-vmm-libraries.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
+import { fixtureFirmware } from "./helpers/firmware.ts";
 import { runFixtureGitSync } from "./helpers/fixture-git.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
@@ -484,6 +485,47 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         })
       ).toThrow("libkrunfw SHA-256 mismatch for pinned_binary provenance");
       expect(existsSync(badPinnedOut)).toBe(false);
+
+      const wrongPayload = join(root, "wrong-kernel.dylib");
+      writeFileSync(wrongPayload, fixtureFirmware());
+      expect(() =>
+        buildVmmProviderArchive({
+          outDir: badPinnedOut,
+          libkrunPath: inputs.libkrunPath,
+          libkrunfwPath: wrongPayload,
+          libkrunfwProvenance: "source_build",
+          agentPath: inputs.agentPath,
+        })
+      ).toThrow("reviewed source-built kernel");
+      expect(existsSync(badPinnedOut)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("the Mac build refuses compilable unreviewed C and symlinks before invoking the compiler", () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-unverified-firmware-"));
+    try {
+      const dest = join(root, "libkrunfw.5.dylib");
+      const script = resolve(
+        import.meta.dir,
+        "../packages/runtime-core/provider-patches/firmware/build-macos.sh"
+      );
+      const check = (input: string, error: string) => {
+        const result = spawnSyncBounded(["/bin/bash", script, input, dest]);
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr.toString()).toContain(error);
+        expect(existsSync(dest)).toBe(false);
+      };
+      const source = join(root, "kernel.c");
+      writeFileSync(source, "int valid_but_unreviewed(void) { return 1; }\n");
+      writeFileSync(join(root, "kernel.config"), "wrong config\n");
+      check(root, "Firmware input verification failed");
+      const linked = join(root, "linked");
+      mkdirSync(linked);
+      writeFileSync(join(linked, "kernel.config"), "wrong config\n");
+      symlinkSync(source, join(linked, "kernel.c"));
+      check(linked, "Expected regular kernel.config and kernel.c files");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -905,6 +947,27 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       ).find((entry) => entry.path.endsWith("/agent-rootfs/bin/busybox"));
       expect(extractedBusybox?.type).toBe("file");
       expect(extractedBusybox?.mode).toBe(0o755);
+
+      // A failed Linux-to-Mac handoff must not silently use the old firmware.
+      const firmwareDir = join(root, "firmware");
+      mkdirSync(firmwareDir);
+      writeFileSync(
+        join(firmwareDir, "kernel.c"),
+        "int valid_but_unreviewed(void) { return 1; }\n"
+      );
+      writeFileSync(join(firmwareDir, "kernel.config"), "stale config");
+      await expect(
+        prepareVmmProviderArchive({
+          agentPath,
+          sourceSpec,
+          firmwareDir,
+          outDir: join(root, "out-bad-firmware"),
+          sourceArchive: sourceArchivePath,
+          buildArchive: () => {
+            throw new Error("Unexpected binary fallback");
+          },
+        })
+      ).rejects.toThrow("Unable to build libkrunfw");
 
       // Tampered member SHA-256 inside the archive must be refused.
       await expect(

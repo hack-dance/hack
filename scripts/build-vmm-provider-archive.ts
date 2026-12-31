@@ -48,6 +48,8 @@ import {
   writeTar,
 } from "./lib/deterministic-tar.ts";
 
+import { firmwarePayload, KERNEL_PAYLOAD_SHA256 } from "./lib/vmm-firmware.ts";
+
 const ROOT = resolve(import.meta.dir, "..");
 const PATCHES_DIR = join(ROOT, "packages/runtime-core/provider-patches");
 const DEFAULT_RECIPE_PATH = join(PATCHES_DIR, "hack-vmm.json");
@@ -210,12 +212,14 @@ export interface VmmProviderRecipe {
   };
 }
 
+type FirmwareProvenance = "pinned_binary" | "source_build" | "staged_input";
+
 export interface BuildVmmProviderArchiveOptions {
   readonly outDir: string;
   readonly recipePath?: string;
   readonly libkrunPath?: string;
   readonly libkrunfwPath: string;
-  readonly libkrunfwProvenance?: "pinned_binary" | "staged_input";
+  readonly libkrunfwProvenance?: FirmwareProvenance;
   readonly agentPath?: string;
   readonly agentRootfsPath?: string;
   readonly storageTemplatePath?: string;
@@ -252,14 +256,17 @@ export interface VmmProviderBuildInfo {
     }[];
   };
   readonly libkrunfw: {
-    readonly provenance: "pinned_binary" | "staged_input";
-    readonly built_from_source: false;
+    readonly provenance: FirmwareProvenance;
+    readonly built_from_source: boolean;
+    readonly kernel_payload_sha256?: string;
     readonly abi_version: number;
     readonly install_name: string;
     readonly sha256: string;
     readonly upstream_reference_repository: string;
     readonly upstream_reference_commit: string;
-    readonly correspondence: "unverified_upstream_provenance_record";
+    readonly correspondence:
+      | "unverified_upstream_provenance_record"
+      | "verified_kernel_payload";
     readonly pinned_archive?: {
       readonly release_tag: string;
       readonly asset: string;
@@ -1761,10 +1768,11 @@ function createVmmBuildInfo(opts: {
   readonly checksums: Readonly<Record<string, string>>;
   readonly libkrunBuiltFromSource: boolean;
   readonly libkrunfwSha: string;
-  readonly libkrunfwProvenance: "pinned_binary" | "staged_input";
+  readonly libkrunfwProvenance: FirmwareProvenance;
   readonly agentBuiltFromSource: boolean;
 }): VmmProviderBuildInfo {
   const { recipe, patchesDir } = opts;
+  const builtFirmware = opts.libkrunfwProvenance === "source_build";
   const patchDigests = recipe.libkrun.patches.map((patch) => {
     const patchPath = join(patchesDir, patch);
     assertRegularNonSymlinkFile(patchPath, `libkrun patch ${patch}`);
@@ -1799,14 +1807,21 @@ function createVmmBuildInfo(opts: {
     },
     libkrunfw: {
       provenance: opts.libkrunfwProvenance,
-      built_from_source: false,
+      built_from_source: builtFirmware,
+      ...(builtFirmware
+        ? { kernel_payload_sha256: KERNEL_PAYLOAD_SHA256 }
+        : {}),
       abi_version: recipe.libkrunfw.abi_version,
-      install_name: recipe.libkrunfw.install_name,
+      install_name: builtFirmware
+        ? `@rpath/${recipe.libkrunfw.install_name}`
+        : recipe.libkrunfw.install_name,
       sha256: opts.libkrunfwSha,
       upstream_reference_repository:
         recipe.libkrunfw.upstream_reference_repository,
       upstream_reference_commit: recipe.libkrunfw.upstream_reference_commit,
-      correspondence: recipe.libkrunfw.correspondence,
+      correspondence: builtFirmware
+        ? "verified_kernel_payload"
+        : recipe.libkrunfw.correspondence,
       ...(opts.libkrunfwProvenance === "pinned_binary"
         ? {
             pinned_archive: {
@@ -1818,7 +1833,7 @@ function createVmmBuildInfo(opts: {
             },
           }
         : {}),
-      remaining_gap: recipe.libkrunfw.remaining_gap,
+      remaining_gap: builtFirmware ? "" : recipe.libkrunfw.remaining_gap,
     },
     agent: {
       provenance: opts.agentBuiltFromSource ? "source_build" : "staged_input",
@@ -1868,8 +1883,19 @@ export function buildVmmProviderArchive(
       `libkrunfw SHA-256 mismatch for pinned_binary provenance: expected ${recipe.libkrunfw.pinned_archive.member_sha256}, got ${libkrunfwSha}.`
     );
   }
-  const resolvedLibkrunfwProvenance: "pinned_binary" | "staged_input" =
-    matchesPinnedLibkrunfw ? "pinned_binary" : "staged_input";
+  let resolvedLibkrunfwProvenance: FirmwareProvenance = matchesPinnedLibkrunfw
+    ? "pinned_binary"
+    : "staged_input";
+  if (options.libkrunfwProvenance === "source_build") {
+    if (
+      matchesPinnedLibkrunfw ||
+      sha256(firmwarePayload(Buffer.from(libkrunfwBytes))) !==
+        KERNEL_PAYLOAD_SHA256
+    ) {
+      fail("libkrunfw does not contain the reviewed source-built kernel.");
+    }
+    resolvedLibkrunfwProvenance = "source_build";
+  }
 
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
 

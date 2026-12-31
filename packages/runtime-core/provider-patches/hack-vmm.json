@@ -53,7 +53,7 @@
       "member_path": "lib/libkrunfw.5.dylib",
       "member_sha256": "33f12be46065231ebaae6f03afd2926a5911b3deec17de2ec4bd9bc8618ad3f6"
     },
-    "remaining_gap": "Not built from source on macOS release runners: smol-machines/smolvm@v1.35.4 lib/libkrun.provenance cites smol-machines/libkrunfw@cb2901f882a30f923da88e8310006d3ea5a71f79 (Linux 6.18.60 via build_on_krunvm.sh), which Hack has not independently reproduced from source. Release builds retain this SHA-256-pinned ABI-5 binary until a reproducible libkrunfw source build pipeline is established."
+    "remaining_gap": "Not built from source by Hack for the pinned development archive. Its upstream reference identifies Linux 6.18.60 but does not reproduce this binary. The release workflows build a separate kernel from the pinned sources."
   },
   "agent": {
     "manifest": "packages/hack-vm-agent/Cargo.toml",

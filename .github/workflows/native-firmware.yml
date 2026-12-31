@@ -1,0 +1,31 @@
+name: Build the Apple Silicon guest kernel
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+          sparse-checkout: packages/runtime-core/provider-patches
+      - name: Cross-compile the pinned ARM64 kernel
+        run: bash packages/runtime-core/provider-patches/firmware/build-linux.sh "$RUNNER_TEMP/firmware"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-firmware-${{ inputs.revision }}
+          path: |
+            ${{ runner.temp }}/firmware/kernel.config
+            ${{ runner.temp }}/firmware/kernel.c
+          if-no-files-found: error
+          retention-days: 3

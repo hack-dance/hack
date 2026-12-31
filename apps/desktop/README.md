@@ -110,8 +110,11 @@ update unless you press its Run or Fix all button.
 The app looks for `hack` and `hack-next` on `PATH`, then checks
 `~/.hack/bin/hack`, `~/.hack-next/bin/hack-next` and both names under
 `~/.local/bin`. This lets Finder find a user launcher even when it starts
-Desktop without your shell's search path. The same ownership and interpreter
-checks apply everywhere. Among compatible Hack 5 installs the app prefers
+Desktop without your shell's search path. If you chose a custom install in
+Desktop, the app and menu bar also check that exact saved launcher when
+Finder omits its directory. They leave your shell's `PATH` alone. Keep the
+settings file and its folder private. The same ownership and interpreter
+checks apply to every launcher. Among compatible Hack 5 installs the app prefers
 your saved choice, then stable, then prerelease. A `hack` launcher reporting a
 preview version counts as a prerelease. When every readable CLI is
 incompatible, Setup names the installed version and blocks the other steps.

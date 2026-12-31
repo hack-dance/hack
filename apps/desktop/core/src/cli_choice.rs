@@ -85,12 +85,13 @@ impl Choice {
     #[must_use]
     pub fn load() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let (installs, rejected) = discover(
+        let saved = settings_path().and_then(|p| read_saved(&p));
+        let (installs, rejected) = discover_with_saved(
             std::env::var_os("PATH").as_deref(),
             home.as_deref(),
+            saved.as_deref(),
             trusted,
         );
-        let saved = settings_path().and_then(|p| read_saved(&p));
         Self {
             rejected,
             ..Self::pick(installs, saved.as_deref()).prefer_supported(|install| {
@@ -233,6 +234,15 @@ pub fn discover(
     home: Option<&Path>,
     is_trusted: impl Fn(&Path) -> bool,
 ) -> (Vec<Install>, Vec<PathBuf>) {
+    discover_with_saved(path_env, home, None, is_trusted)
+}
+
+fn discover_with_saved(
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    saved: Option<&Path>,
+    is_trusted: impl Fn(&Path) -> bool,
+) -> (Vec<Install>, Vec<PathBuf>) {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut rejected = Vec::new();
@@ -282,6 +292,19 @@ pub fn discover(
             consider(&home.join(".local/bin"), name, channel);
         }
     }
+    // A graphical launch may not inherit the PATH where the user chose
+    // a custom installation. Recheck only that launcher, never its siblings.
+    if let Some(path) = saved.filter(|p| p.is_absolute())
+        && let Some(dir) = path.parent()
+        && !dir
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        && let Some((name, channel)) = names
+            .into_iter()
+            .find(|(name, _)| dir.join(name).as_os_str() == path.as_os_str())
+    {
+        consider(dir, name, channel);
+    }
     (out, rejected)
 }
 
@@ -319,9 +342,14 @@ struct Saved {
     cli: Option<PathBuf>,
 }
 
-/// The saved CLI path, if any.
+/// Only owner-controlled settings can nominate a launcher outside PATH.
 #[must_use]
 pub fn read_saved(file: &Path) -> Option<PathBuf> {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if !crate::doctor_plugins::guarded_names(file, uid, &mut 64, false) || !file.is_file() {
+        return None;
+    }
     let text = std::fs::read_to_string(file).ok()?;
     serde_json::from_str::<Saved>(&text).ok()?.cli
 }
@@ -365,7 +393,8 @@ mod tests {
     fn tree(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("hack-cli-choice-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
         d
     }
 
@@ -403,6 +432,78 @@ mod tests {
         let gone = Choice::pick(found, Some(Path::new("/nowhere/hack-next")));
         assert_eq!(gone.selected.unwrap().channel, Channel::Stable);
         std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn a_saved_custom_install_survives_a_graphical_login_without_its_path() {
+        let home = tree("custom");
+        let old = home.join(".hack/bin/hack");
+        let preview = home.join("custom preview/bin/hack-next");
+        let sibling = preview.with_file_name("hack");
+        for file in [&old, &preview, &sibling] {
+            exe(file);
+        }
+        let file = home.join("config/settings.json");
+        write_saved(&file, &preview).unwrap();
+        let saved = read_saved(&file);
+        let (found, refused) = discover_with_saved(None, Some(&home), saved.as_deref(), |_| true);
+        assert!(refused.is_empty());
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|i| i.path != sibling));
+        let choice = Choice::pick(found, saved.as_deref()).prefer_supported(|i| {
+            Some(
+                if i.path == old {
+                    "4.2.1"
+                } else {
+                    "5.0.0-next.1"
+                }
+                .into(),
+            )
+        });
+        assert_eq!(choice.saved_selection(), Some(preview.as_path()));
+        assert_eq!(choice.selected.unwrap().channel, Channel::Prerelease);
+        let (found, rejected) =
+            discover_with_saved(None, Some(&home), Some(&preview), |p| p != preview);
+        assert_eq!(rejected, [preview]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, old);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_saved(&file).is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_saved_choice_does_not_expand_the_search_path() {
+        let home = tree("off-path");
+        let launcher = home.join("channel/bin/hack");
+        exe(&launcher);
+        let other = launcher.with_file_name("other");
+        exe(&other);
+        let joined = home.join("channel/bin:extra/hack");
+        exe(&joined);
+        for invalid in [
+            &other,
+            &joined,
+            Path::new("channel/bin/hack"),
+            &home.join("channel/../channel/bin/hack"),
+            &home.join("missing/hack-next"),
+        ] {
+            assert!(
+                discover_with_saved(None, None, Some(invalid), |_| true)
+                    .0
+                    .is_empty()
+            );
+        }
+        let path = launcher.parent().unwrap().as_os_str();
+        let (found, _) = discover_with_saved(Some(path), None, Some(&launcher), |_| true);
+        assert_eq!(found.len(), 1);
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            discover_with_saved(None, None, Some(&launcher), |_| true)
+                .0
+                .is_empty()
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

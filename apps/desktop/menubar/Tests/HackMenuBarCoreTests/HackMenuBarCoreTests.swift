@@ -561,6 +561,56 @@ struct StateReducerTests {
 
 @Suite("CliDiscovery")
 struct CliDiscoveryTests {
+    @Test("Finder can reopen the saved custom launcher without adding its siblings to PATH")
+    func savedCustomLauncher() throws {
+        let home = try makePrivateTempDir(prefix: "hack-mb-choice")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let fm = FileManager.default
+        let bin = home.appendingPathComponent("custom preview/bin", isDirectory: true)
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let preview = bin.appendingPathComponent("hack-next")
+        let sibling = bin.appendingPathComponent("hack")
+        try makeExecutable(at: preview)
+        try makeExecutable(at: sibling)
+        let file = try #require(CliDiscovery.desktopSettingsPath(home: home.path))
+        try fm.createDirectory(
+            atPath: (file as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let settings = try JSONEncoder().encode(["cli": preview.path])
+        try #require(fm.createFile(atPath: file, contents: settings, attributes: [.posixPermissions: 0o600]))
+        let result = CliDiscovery.discover(pathEnv: nil, home: home.path)
+        #expect(result.selected?.path == preview.path)
+        #expect(result.selected?.channel == .prerelease)
+        #expect(!result.installs.contains { $0.path == sibling.path })
+
+        let alias = home.appendingPathComponent("hack-next")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: preview)
+        let viaPath = CliDiscovery.discover(pathEnv: home.path, home: home.path)
+        #expect(viaPath.selected?.path == preview.path)
+
+        try fm.setAttributes([.posixPermissions: 0o666], ofItemAtPath: file)
+        #expect(CliDiscovery.readSavedCliPath(settingsFile: file) == nil)
+        #expect(CliDiscovery.discover(pathEnv: nil, home: home.path).selected?.path != preview.path)
+        try fm.setAttributes([.posixPermissions: 0o666], ofItemAtPath: preview.path)
+        #expect(CliDiscovery.discover(pathEnv: nil, home: home.path, savedCliPath: preview.path).selected?.path != preview.path)
+    }
+
+    @Test("A saved launcher still has to pass the executable and trust checks")
+    func invalidCustomLauncher() throws {
+        let home = try makePrivateTempDir(prefix: "hack-mb-invalid")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("hack")
+        try makeExecutable(at: file, body: "#!/usr/bin/env sh\nexit 0\n")
+        let refused = CliDiscovery.discover(pathEnv: nil, home: home.path, savedCliPath: file.path)
+        #expect(refused.rejected.contains(file.path))
+        #expect(refused.selected?.path != file.path)
+        let other = home.appendingPathComponent("other")
+        try makeExecutable(at: other)
+        #expect(CliDiscovery.discover(pathEnv: nil, home: home.path, savedCliPath: other.path).selected?.path != other.path)
+    }
+
     @Test("Discovers hack and hack-next, preserves launcher symlinks, and enforces trust boundary")
     func discoveryAndTrust() throws {
         let dir = try makePrivateTempDir(prefix: "hack-mb-cli")

@@ -271,12 +271,24 @@ impl Status {
 pub(in crate::compose::global) fn run(
     cmd: &Invocation,
     home: PathBuf,
-    hint: &str,
+    native: bool,
     signal: &AtomicUsize,
 ) -> Option<io::Result<ExitCode>> {
     let plan = Plan::read(&home)?;
     let color = settings::color()?;
-    let docker = Program::on_path("docker")?.to_str()?.to_owned();
+    let Some(program) = Program::on_path("docker") else {
+        let message = if native {
+            "Docker is not on PATH. Global status checks the shared Compose stack. For the selected Native project, run hack ps in its folder."
+        } else {
+            "Docker is not on PATH. Make the Docker CLI available and retry hack global status."
+        };
+        return Some(output::failure(
+            cmd.flag("json"),
+            "E_DOCKER_UNAVAILABLE",
+            message,
+        ));
+    };
+    let docker = program.to_str()?.to_owned();
     let stack = Stack {
         home,
         docker,
@@ -291,7 +303,7 @@ pub(in crate::compose::global) fn run(
         stack: &stack,
         signal,
     };
-    let status = Status::inspect(&client, &plan, hint);
+    let status = Status::inspect(&client, &plan, status_hint(native));
     if let Some(exit) = interrupted_exit(signal) {
         return Some(Ok(exit));
     }

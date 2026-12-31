@@ -23,6 +23,13 @@ skips opening a project URL when it confirms that the route has stopped serving.
 
 Run `hack doctor --install-checks --json` from the CLI you intend to use. It lists the first Hack on PATH, the selected executable, desktop flag support, hackd version and ownership, the home and global proxy versions, and stale daemon files. Desktop shows these checks in the Hack CLI setup step and in Doctor. If another Hack comes first on PATH, select the intended executable in Setup and use the reported PATH change for your shell.
 
+When debugging a preview with `hack-next daemon start --foreground`, the
+daemon should read the same project list as `hack-next daemon start`. In
+`5.0.0-next.42`, a foreground Native daemon can read the caller’s list
+instead. If the lists differ, quit the foreground daemon with Ctrl-C and
+run `hack-next daemon start` from the same installation. Leave both
+project registries in place.
+
 From a source checkout, `bun index.ts daemon start` starts the same Bun runtime
 and entry script, even if a different `hack` comes first on PATH. A detached
 start requires hackd to report the CLI's version; a failed start names the

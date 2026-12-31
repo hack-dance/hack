@@ -220,6 +220,13 @@ impl<'a> Up<'a> {
                 return effect.unavailable(self.cmd);
             };
             let error = answer.error();
+            if error.is_none()
+                && let Some(root) = activity.registry_home()
+            {
+                let _ = crate::project::registration::authored_up(
+                    root, self.cmd, project, &doc, signal, check,
+                );
+            }
             // Timing failures after dispatch cannot authorize replay.
             let records = timings.complete(error.is_some()).unwrap_or_default();
             let published = destination.publish(records, signal);

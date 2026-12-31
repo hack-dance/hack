@@ -3445,6 +3445,12 @@ For a running Docker engine, `hack global logs` follows the proxy by
 default. Select a logging service to read its own stack. Use `--no-follow`
 for a snapshot. Pretty output groups lines per service and stream.
 
+The first interactive `up` of a Direct VM project asks to share the checkout
+when it has no machine settings. `native setup` asks the same question for
+both project formats. The question comes before the home, hooks and VM. A yes
+publishes a private settings file for that checkout, then `up` reads every
+input again. Existing settings and `HACK_NATIVE_SHARED_SOURCE` always win.
+
 A standard installation selects the machine engine for `global up` and
 `global install`. Project settings do not affect these commands. If Native
 is selected, use `hack native setup`. To start the shared Compose proxy

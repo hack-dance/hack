@@ -6,6 +6,16 @@ the wrong address; a running container alone does not prove routing works.
 
 ## Diagnose it
 
+Use `hack global status --json --observe` for a read-only check. If Docker
+is missing, it reports `docker.state` as `not_installed` and leaves the
+stack checks unknown. Ordinary status can offer to start a stopped engine.
+It returns `E_DOCKER_UNAVAILABLE` if the Docker CLI is missing.
+
+If Docker answers but a stack file is missing, check `summary.ok` even
+when the command exits successfully. A Native preview can use a separate
+home. Run `HACK_RUNTIME_BACKEND=compose hack global status --json --observe`
+to inspect the shared stack, or `hack ps` in a Native project to check it.
+
 ```sh
 hack doctor
 hack global status --json

@@ -153,6 +153,8 @@ const LIVE_PHASES: [(&str, &[&str]); 2] = [
             "sleep-intent",
             "sleeping",
             "wake-intent",
+            // An interrupted thaw can leave paused containers awaiting cleanup.
+            "reconciled-cleanup-only",
             "failed-retained",
             "cleanup-intent",
         ],

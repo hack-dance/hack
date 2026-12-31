@@ -117,6 +117,10 @@ accepts 60 to 600 seconds for `up`. An in-place restart takes at most
 the stop and keeps named volumes for the next start. If the images are
 already cached, use `hack up -d --offline` to reopen the project without
 checking image tags online. Direct VM projects refuse `down --remove-data`.
+
+After a successful Direct `up` or `down`, Hack tries to keep the EROFS
+image store within 16 GiB. Running and stopped projects, retained builds
+and current tags keep their images even if they exceed that target.
 If Hack reports incomplete helper cleanup, check `hack ps --json`, correct
 the reported problem and retry `hack down` from the same checkout.
 
@@ -186,8 +190,9 @@ when a new run needs the room. Runs that keep their data are never archived; whe
 remove the data of a project you no longer use.
 
 The host image cache keeps up to 64 verified registry archives and defaults to
-16 GiB. When a new archive would exceed either limit, Hack evicts the least
-recently used archives until it fits. Recorded runs, retained graphs and active
+16 GiB. When a new archive would exceed either limit, Hack first evicts
+archives with a verified Direct EROFS copy. Within each group, the least
+recently used archives go first. Recorded runs, retained graphs and active
 loads keep their archives. If they leave too little room, Hack reports
 `image_archive_cache_budget` with the new archive size and the number of bytes
 in use. Images already loaded in the pool stay loaded.
@@ -261,10 +266,11 @@ off when state is steady and reset immediately on observed changes:
   up to 30 s while idle. Brief memory spikes between 30 s samples can be missed
   by the sampled peak, while kernel cumulative counters (PSI stalls, OOM kills,
   and major faults) remain preserved.
-- **Guest memory return.** After its initial post-startup reclaim, the guest
-  memory-return loop continues watching for quiet periods (60 s idle watch,
-  90 s quiet window) and can compact and return free guest memory repeatedly
-  while the pool stays idle.
+- **Guest memory return.** Once per boot, the shared pool asks Linux to release
+  unused cached pages of the read-only Docker tools it used during startup.
+  The verified in-memory copies of `runc` and `docker-init` stay available.
+  The guest also compacts free memory after 30 seconds of quiet and checks
+  for new activity every 60 seconds while idle.
 - **Direct VM memory release.** A Direct VM returns memory that the guest frees
   to the Mac by default, as the shared pool does. To turn this off for one start,
   run `SMOLVM_BALLOON_RECLAIM=0 hack up`. The setting applies until that VM stops.

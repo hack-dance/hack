@@ -249,15 +249,15 @@ fn cached(
         .map_err(|_| invalid())
 }
 
-pub(in crate::provider) fn build_present(
+pub(in crate::provider) fn projection_present(
     candidate: &Candidate,
-    runtime: &DirectVmmRuntime,
+    binary: &ImageStoreCli,
     config: &str,
 ) -> Result<bool, CandidateError> {
     cached(
         &candidate.state_root.join("artifacts/direct-images"),
         &default_store_root(candidate),
-        runtime.image_store(),
+        binary,
         config,
     )
 }

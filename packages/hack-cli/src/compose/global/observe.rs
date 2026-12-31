@@ -135,14 +135,17 @@ impl Client<'_> {
         }
     }
     fn stack_status(&self, dir: &str, missing_hint: &str) -> (Value, Value) {
-        let file = self.stack.home.join(dir).join("docker-compose.yml");
+        let directory = self.stack.home.join(dir);
+        let file = directory.join("docker-compose.yml");
         let file_text = match settings::read_regular(&file, 2 * 1024 * 1024) {
             Ok(b) => b,
             Err(e) => {
-                let (ok, error) = if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) {
+                // A dangling link also produces ENOENT. Only recommend
+                // installation when the directory or file entry is absent.
+                let absent = e.kind() == io::ErrorKind::NotFound
+                    && (inputs::absent(&directory)
+                        || (directory.is_dir() && inputs::absent(&file)));
+                let (ok, error) = if absent {
                     (
                         json!(false),
                         format!("Missing {} ({missing_hint})", file.display()),

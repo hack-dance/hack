@@ -21,10 +21,16 @@ impl Server {
             "native-probe",
             r#"echo called >> "$HACK_HOME/probe"; exit 9"#,
         );
-        let child = h
-            .command(f, &f.binary, &["start", "--foreground"])
-            .env("HACK_RUNTIME_BACKEND", backend)
-            .env("HACK_NATIVE_BINARY", f.path.join("native-probe"))
+        Self::launch(
+            h,
+            h.command(f, &f.binary, &["start", "--foreground"])
+                .env("HACK_RUNTIME_BACKEND", backend)
+                .env("HACK_NATIVE_BINARY", f.path.join("native-probe")),
+        )
+    }
+
+    fn launch(h: &Home, command: &mut std::process::Command) -> Self {
+        let child = command
             .env("HACK_LAUNCHD_DISABLE", "1")
             .stdin(Stdio::null())
             .spawn()
@@ -77,6 +83,44 @@ impl Drop for Server {
             let _ = self.0.wait();
         }
     }
+}
+
+#[test]
+fn foreground_candidate_reads_the_registry_that_owns_its_socket() {
+    let (f, channel, _) = listing_setup();
+    let caller = Home::new();
+    let registry = channel.0.join("projects.json");
+    let saved = fs::read(&registry).unwrap();
+    let other = caller.0.join("projects.json");
+    let empty = br#"{"version":1,"projects":[]}"#;
+    fs::write(&other, empty).unwrap();
+    let native = channel.0.join("native");
+    fs::create_dir(&native).unwrap();
+    f.script("tmux", "exit 1");
+    f.script("native-probe", "exit 9");
+    let server = Server::launch(
+        &channel,
+        caller
+            .command(&f, &f.binary, &["start", "--foreground"])
+            .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+            .env("HACK_CANDIDATE_DEFAULT", "native")
+            .env("HACK_CANDIDATE_CLI_HOME", &channel.0)
+            .env("HACK_CANDIDATE_NATIVE_HOME", &native)
+            .env("HACK_NATIVE_BINARY", f.path.join("native-probe"))
+            .env("HACK_GLOBAL_CONFIG_PATH", caller.0.join("hack.config.json"))
+            .env("HACK_DAEMON_DISABLE_DOCKER_EVENTS", "1"),
+    );
+    for route in ["/v1/projects", "/v1/projects?summary=true"] {
+        let response = server.get(&channel, route, 200);
+        let rows = response["projects"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{route}");
+        assert_eq!(rows[0]["name"], "dashboard");
+        assert_eq!(rows[0]["backend"], "native");
+    }
+    assert!(!caller.dir().exists());
+    assert_eq!(fs::read(&registry).unwrap(), saved);
+    assert_eq!(fs::read(&other).unwrap(), empty);
+    assert!(!f.path.join("transfers").exists());
 }
 
 #[test]

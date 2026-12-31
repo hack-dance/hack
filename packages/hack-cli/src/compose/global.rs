@@ -251,7 +251,7 @@ pub(crate) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
             );
         }
         if cmd.path == "global status" && cmd.only(&["json", "no-interactive"]) {
-            return observe::status::run(cmd, home, status_hint(native), signal);
+            return observe::status::run(cmd, home, native, signal);
         }
         let mutating = matches!(cmd.path.as_str(), "global down" | "global logs-reset")
             && cmd.only(&["no-interactive"]);

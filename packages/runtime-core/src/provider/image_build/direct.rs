@@ -130,6 +130,39 @@ impl Receipt {
     }
 }
 
+/// A build key can outlive its project and be reused by another checkout.
+pub(in crate::provider) fn retain_outputs(
+    candidate: &Candidate,
+    pins: &mut std::collections::BTreeSet<String>,
+) -> Result<(), CandidateError> {
+    let root = candidate.state_root.join("artifacts/direct-builds");
+    crate::reject_aliased_state(&root)?;
+    if !root.try_exists().map_err(state::io)? {
+        return Ok(());
+    }
+    state::check_private_directory(&root)?;
+    for entry in std::fs::read_dir(root).map_err(state::io)? {
+        let entry = entry.map_err(state::io)?;
+        let key = entry.file_name().into_string().map_err(|_| invalid())?;
+        if !hex64(&key) {
+            return Err(invalid());
+        }
+        state::check_private_directory(&entry.path())?;
+        if entry
+            .path()
+            .join("image.pending")
+            .try_exists()
+            .map_err(state::io)?
+        {
+            return Err(invalid());
+        }
+        if let Some(receipt) = Receipt::read(&entry.path().join("image.json"), &key)? {
+            pins.insert(receipt.config);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(in crate::provider) struct Resolved {
     selected: BTreeMap<String, Receipt>,
@@ -294,9 +327,9 @@ impl Batch<'_> {
         let digest = hash(&bases)?;
         if let Some(prior) = Receipt::read(&file, key)?
             && prior.reuse(input.policy, Some(&digest))
-            && crate::provider::direct_project::images::build_present(
+            && crate::provider::direct_project::images::projection_present(
                 self.candidate,
-                self.runtime,
+                self.runtime.image_store(),
                 &prior.config,
             )?
         {

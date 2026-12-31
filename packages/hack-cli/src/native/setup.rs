@@ -1,7 +1,7 @@
 //! Inspect using the linked runtime, before any filesystem or network effect.
 //! Installation uses the signed sibling in a minimal process environment.
 //! Once it starts, only that process can report whether it finished.
-mod consent;
+pub(super) mod consent;
 use super::*;
 use crate::{
     launcher,
@@ -203,7 +203,7 @@ fn install(
                 },
             );
         };
-        match consent::confirm(&signals, "Download and prepare these pinned files?") {
+        match consent::confirm(&signals.status, "Download and prepare these pinned files?") {
             Ok(true) => options.accept = true,
             Ok(false) => {
                 output::diagnostic("Pinned downloads declined; no files downloaded or installed.");

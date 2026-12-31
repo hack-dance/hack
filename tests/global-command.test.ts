@@ -16,6 +16,7 @@ import {
   readdir,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -64,6 +65,7 @@ const ISOLATED_ENV = [
 ] as const;
 const originalIsolatedEnv = new Map<string, string | undefined>();
 const execCalls: string[][] = [];
+let dockerInstalled = true;
 const runCalls: string[][] = [];
 /** Where each `run` call sent the child's stdout. */
 const runStdoutTargets: string[] = [];
@@ -103,8 +105,12 @@ const shellMock = await registerScopedModuleMock({
       runStdoutTargets.push(opts?.stdout ?? "inherit");
       return runExitResponder?.(cmd) ?? 0;
     },
-    findExecutableInPath: (name?: string) =>
-      name === "hack" ? "/usr/local/bin/hack" : "/usr/bin/mkcert",
+    findExecutableInPath: (name?: string) => {
+      if (name === "docker" && !dockerInstalled) {
+        return null;
+      }
+      return name === "hack" ? "/usr/local/bin/hack" : "/usr/bin/mkcert";
+    },
     CommandError: class CommandError extends Error {},
   },
 });
@@ -209,6 +215,7 @@ beforeEach(async () => {
     Reflect.deleteProperty(process.env, key);
   }
   execCalls.length = 0;
+  dockerInstalled = true;
   runCalls.length = 0;
   linuxDnsPrivileged.length = 0;
   fakeLinuxResolvedActive = false;
@@ -757,6 +764,94 @@ test("global up fails when compose files are missing", async () => {
   const { runCli } = await import("../src/cli/run.ts");
   const code = await runCli(["global", "up"]);
   expect(code).toBe(1);
+});
+
+async function classicStatus(engine: string, json = true) {
+  const previous = process.env.HACK_RUNTIME_BACKEND;
+  process.env.HACK_RUNTIME_BACKEND = engine;
+  const chunks: string[] = [];
+  const write = spyOn(process.stdout, "write").mockImplementation((chunk) => {
+    chunks.push(String(chunk));
+    return true;
+  });
+  try {
+    const { runCli } = await import("../src/cli/run.ts");
+    const code = await runCli([
+      "global",
+      "status",
+      ...(json ? ["--json"] : []),
+    ]);
+    return { code, text: chunks.join("") };
+  } finally {
+    write.mockRestore();
+    restoreEnv("HACK_RUNTIME_BACKEND", previous);
+    resetStdoutReservationForTests();
+  }
+}
+
+test.each([
+  "native",
+  "compose",
+])("global status on %s refuses missing Docker before any probe", async (engine) => {
+  dockerInstalled = false;
+  const { code, text } = await classicStatus(engine);
+  expect(code).toBe(1);
+  const error = machineError(text, "E_DOCKER_UNAVAILABLE");
+  expect(error.message).toContain("Docker is not on PATH");
+  expect(error.message.includes("hack ps")).toBe(engine === "native");
+  expect(execCalls.filter(([tool]) => tool === "docker")).toEqual([]);
+  expect(runCalls).toEqual([]);
+});
+
+test.each([
+  "native",
+  "compose",
+])("global status on %s skips absent stacks and gives the selected engine's hint", async (engine) => {
+  await mkdir(process.env.HACK_HOME!, { recursive: true });
+  await writeFile(
+    join(process.env.HACK_HOME!, "hack.config.json"),
+    JSON.stringify({
+      logging: { enabled: true },
+      runtime: { engine: engine === "native" ? "compose" : "native" },
+    })
+  );
+  const hint =
+    engine === "native"
+      ? "HACK_RUNTIME_BACKEND=compose"
+      : "hack global install";
+  const { code, text } = await classicStatus(engine);
+  expect(code).toBe(0);
+  const report = JSON.parse(text);
+  expect(report.summary.ok).toBe(false);
+  expect(report.proxy_network.ok).toBeNull();
+  for (const group of [report.caddy, report.logging]) {
+    expect(group.ok).toBe(false);
+    expect(group.error).toContain(hint);
+    expect(group.error.includes("global install")).toBe(engine === "compose");
+  }
+  const terminal = await classicStatus(engine, false);
+  expect(terminal.code).toBe(0);
+  expect(terminal.text).toContain(hint);
+  expect(
+    execCalls.some(([tool, op]) => tool === "docker" && op === "info")
+  ).toBe(true);
+  expect(
+    execCalls.filter(([, op]) => op === "compose" || op === "inspect")
+  ).toEqual([]);
+  expect(runCalls).toEqual([]);
+});
+
+test("global status never recommends installation for a dangling stack directory", async () => {
+  const dir = dirname(globalCaddyComposePath());
+  await mkdir(dirname(dir), { recursive: true });
+  await symlink(join(tempDir!, "absent"), dir);
+  const { code, text } = await classicStatus("compose");
+  expect(code).toBe(0);
+  const report = JSON.parse(text);
+  expect(report.caddy.error).toContain("Could not read");
+  expect(report.summary.ok).toBe(false);
+  expect(report.proxy_network.ok).toBeNull();
+  expect(execCalls.filter(([, op]) => op === "compose")).toEqual([]);
 });
 
 test("global status --json returns summary payload", async () => {

@@ -699,6 +699,89 @@ fn installed_inaccessible_image_directory_stops_first_start() {
 }
 
 #[test]
+#[ignore = "requires an isolated installed Direct CLI and a guest with image access"]
+fn installed_handwritten_up_registers_before_any_checkout_read() {
+    let fixture = Project::unregistered(|root| {
+        let dir = root.join(".hack");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("hack.config.json"),
+            json!({"schema_version":1,"name":"lab","services":{
+                "web":{"image":"busybox:1.37","command":{"exec":["sleep","3600"]}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    });
+    let path = "/usr/bin:/bin:/usr/sbin:/sbin";
+    assert!(env::split_paths(path).all(|p| !p.join("docker").exists()));
+    let neutral = |args: &[&str]| {
+        let out = fixture
+            .command(args)
+            .current_dir(&fixture.root)
+            .env("HACK_RUNTIME_BACKEND", "native")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} failed with {}",
+            args[0],
+            out.status
+        );
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], true);
+        reply["data"].clone()
+    };
+    let root = fixture.root.join("project");
+    let checkout = root.to_str().unwrap();
+    let registry = fixture.root.join("home/.hack/projects.json");
+    let offline = || neutral(&["projects", "--observe", "--summary", "--json"]);
+    assert_eq!(offline()["projects"], json!([]));
+    assert!(!registry.exists());
+    let up = neutral(&["up", "-d", "--wait", "--path", checkout, "--json"]);
+    assert_eq!(up["readiness"], "ready");
+    // Capture the row before even a read-only CLI call can mask a missed write.
+    let saved: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let row = &saved["projects"][0];
+    assert_eq!(row["repoRoot"], json!(root));
+    assert!(row.get("autostart").is_none());
+    let id = row["id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    for expected in ["running", "stopped"] {
+        let before = fs::read(&registry).unwrap();
+        let inventory = offline();
+        assert_eq!(inventory["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(inventory["projects"][0]["project_id"], id);
+        let live = neutral(&["projects", "--observe", "--runtime", "--json"]);
+        assert_eq!(fs::read(&registry).unwrap(), before);
+        assert_eq!(live["projects"].as_array().unwrap().len(), 1);
+        let project = &live["projects"][0];
+        assert_eq!(project["project_id"], id);
+        assert_eq!(project["engine"], "native");
+        assert_eq!(project["state"], expected);
+        if expected == "running" {
+            assert_eq!(project["services"].as_array().unwrap().len(), 1);
+            assert_eq!(project["services"][0]["name"], "web");
+            assert_eq!(project["services"][0]["ready"], true);
+            let named = neutral(&["status", "--project", "lab", "--json"]);
+            assert_eq!(named["readiness"], "ready");
+            let down = fixture
+                .command(&["down", "--path", checkout, "--json"])
+                .current_dir(&fixture.root)
+                .env("HACK_RUNTIME_BACKEND", "native")
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(down.status.success());
+            let result: Value = serde_json::from_slice(&down.stdout).unwrap();
+            assert_eq!(result["status"], "stopped");
+        }
+    }
+    fixture.quiet();
+}
+
+#[test]
 #[ignore = "requires an installed standard Apple Silicon CLI, pinned Caddy and image downloads"]
 fn installed_unedited_starter() {
     let mut fixture = Project::unregistered(|root| {

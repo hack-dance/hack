@@ -159,6 +159,28 @@ impl Pty {
         assert_eq!(self.before.c_cc, after.c_cc);
     }
 }
+impl Pty {
+    /// Darwin holds an exiting session leader, even after SIGKILL, until its
+    /// terminal output is read. Discard output while waiting, with a deadline.
+    fn reaped_within(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut discard = [0; 8192];
+        loop {
+            while matches!(self.master.read(&mut discard), Ok(n) if n > 0) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 impl Drop for Pty {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
@@ -166,14 +188,9 @@ impl Drop for Pty {
             unsafe {
                 libc::kill(self.child.id() as i32, libc::SIGTERM);
             }
-            let deadline = Instant::now() + self.shutdown_grace;
-            while matches!(self.child.try_wait(), Ok(None)) {
-                if Instant::now() >= deadline {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
+            if !self.reaped_within(self.shutdown_grace) {
+                let _ = self.child.kill();
+                self.reaped_within(Duration::from_secs(5));
             }
         }
     }

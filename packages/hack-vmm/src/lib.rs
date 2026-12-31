@@ -17,17 +17,12 @@
 //! - [`initramfs`]: zero-dependency pure-Rust SVR4 `070701` `newc` CPIO
 //!   initramfs builder, atomic publisher, and verifier (with optional
 //!   deterministic gzip compression).
-//! - [`memory_controller`]: memory and vCPU policy exercised by supervisor tests
-//!   with guest `CAP_MEMORY` telemetry and host memory pressure.
-//! - [`power`]: deterministic idle freeze/thaw and post-thaw `CAP_POWER` clock
-//!   synchronization state machine.
+//! - [`host_pressure`]: host memory pressure telemetry for live boot reports.
 //! - [`machine`]: persistent named microVM machine lifecycle (`hack-vmm machine`)
 //!   with atomic persistence, deterministic vsock bridging, and verified worker management.
 //! - [`stack_runner`]: multi-service direct EROFS microVM stack runner (`hack-vmm stack`)
 //!   with topological startup, VirtioFS shares, and detached TCP-to-vsock port proxying.
 //! - [`claim`]: the CLI project lock that transient commands share.
-//! - [`supervisor`]: [`supervisor::VmmSupervisor`] exercises the memory and power
-//!   policies over v2 sessions in tests. Machine and stack runners do not start it.
 
 use std::{fmt, path::PathBuf};
 
@@ -36,15 +31,13 @@ pub mod config;
 pub mod control_client;
 pub mod fs_watch;
 pub mod host;
+pub mod host_pressure;
 pub mod initramfs;
 pub mod krun;
 pub mod live_boot;
 pub mod machine;
-pub mod memory_controller;
-pub mod power;
 pub mod preflight;
 pub mod stack_runner;
-pub mod supervisor;
 
 /// Package version of `hack-vmm`.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -118,7 +111,7 @@ pub enum VmmError {
         /// Underlying protocol error.
         source: hack_vm_protocol::Error,
     },
-    /// A [`supervisor::VmmSupervisor`] lifecycle invariant or guest reply check failed.
+    /// A VM lifecycle invariant or guest reply check failed.
     Supervisor {
         /// High-level supervision operation context.
         context: &'static str,

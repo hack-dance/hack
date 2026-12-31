@@ -3,6 +3,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   unlinkSync,
@@ -13,6 +14,8 @@ import { join } from "node:path";
 import { readTar } from "../scripts/lib/deterministic-tar.ts";
 import {
   FIRMWARE_LIBRARY,
+  fetchInput,
+  inputs,
   NOTICES,
   packageNotices,
   SOURCE_ASSET,
@@ -26,6 +29,49 @@ import { fixtureFirmware } from "./helpers/firmware.ts";
 
 const sha = (bytes: Uint8Array) =>
   new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+
+function unexpectedDownload(): never {
+  throw new Error("Unexpected aports download");
+}
+
+test("only the locked Alpine GitLab archives are vendored and match their pins", () => {
+  const directory = join(
+    import.meta.dir,
+    "../packages/runtime-core/provider-patches/native-sources"
+  );
+  const vendored: string[] = [];
+  for (const pin of inputs()) {
+    if (new URL(pin.url).hostname === "gitlab.alpinelinux.org") {
+      vendored.push(pin.name);
+      const { path, bytes } = fetchInput(pin, unexpectedDownload);
+      expect(path).toBe(join(directory, pin.name));
+      expect(sha(bytes)).toBe(pin.sha256);
+    } else {
+      const download = () => {
+        throw new Error(`Downloading ${pin.url}`);
+      };
+      expect(() => fetchInput(pin, download)).toThrow(`Downloading ${pin.url}`);
+    }
+  }
+  expect(readdirSync(directory).sort()).toEqual(vendored.sort());
+});
+
+test("missing or modified aports archives fail without a network fallback", () => {
+  const directory = mkdtempSync(join(tmpdir(), "hack-aports-"));
+  try {
+    const pin = {
+      name: "test.aports.tar.gz",
+      sha256: sha(Buffer.from("original")),
+      url: "https://gitlab.alpinelinux.org/alpine/aports/-/archive/test",
+    };
+    const read = () => fetchInput(pin, unexpectedDownload, directory);
+    expect(read).toThrow("ENOENT");
+    writeFileSync(join(directory, pin.name), "changed");
+    expect(read).toThrow(`SHA-256 mismatch for ${pin.name}`);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 function fixturePins(archive: Uint8Array, notices: Uint8Array) {
   return {

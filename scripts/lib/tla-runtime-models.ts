@@ -892,6 +892,13 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "direct-gc",
+    module: "DirectGC",
+    states: 21,
+    invariant: "Preserve",
+    fields: ['launch = "selecting"', "parent = FALSE", "disk = FALSE"],
+  },
+  {
     name: "direct-build",
     module: "DirectBuild",
     states: 584,
@@ -9354,7 +9361,7 @@ const contracts: readonly ModelContract[] = [
         fields: ["stoppedLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
       },
       // PR #1378: after `hack down` leaves the pool idle, a detached worker waits
-      // 15 s before reclaiming guest memory (`sync`, `drop_caches=1`,
+      // 15 s before reclaiming guest memory (`sync`, `drop_caches=3`,
       // `compact_memory=1`). Dispatch and guest completion are modeled as separate
       // steps: rechecking idleness and boot identity under the host provider lease
       // before dispatch, plus persisting a boot-bound `dispatched` fence that
@@ -9364,7 +9371,19 @@ const contracts: readonly ModelContract[] = [
       // worker's idle recheck cannot see it; the start's first step cancels a
       // scheduled reclaim. Without that cancel the reclaim is dispatched under
       // the start.
-      { name: "delayed-reclaim", negative: false, states: 1029 },
+      { name: "delayed-reclaim", negative: false, states: 922 },
+      {
+        name: "delayed-reclaim-no-stop-cancel",
+        negative: true,
+        invariant: "NoRestartOverLiveRun",
+        workers: 1,
+        fields: [
+          "stoppedLive = TRUE",
+          "starting = TRUE",
+          'pool = "stopped"',
+          'run = "none"',
+        ],
+      },
       {
         name: "delayed-reclaim-no-start-cancel",
         negative: true,

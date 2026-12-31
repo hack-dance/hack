@@ -68,9 +68,50 @@ fn authored_build_selection_sends_only_policy_and_pulls_only_selected_external_b
 
 #[test]
 fn authored_input_follows_one_branch_and_no_request_replays() {
+    // Use the production offline reader from outside the checkout. No engine,
+    // daemon, tmux or in-project command can supply the missing registration.
+    const OBSERVE: &str = "HACK_TEST_DIRECT_OBSERVE_HOME";
+    if let Some(root) = std::env::var_os(OBSERVE) {
+        assert_eq!(std::env::current_dir().unwrap().as_os_str(), root);
+        let cmd = CLI
+            .parse(&["projects", "--observe", "--summary", "--json"].map(Into::into))
+            .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            crate::projects::observe(&cmd, &exe).unwrap().unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        return;
+    }
     let (_root, p, h) = fixture();
+    let registry = h.join(".hack");
+    let observe = || {
+        let path = registry.join("projects.json");
+        let before = fs::read(&path).ok();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native::direct::tests::graph::authored_input_follows_one_branch_and_no_request_replays", "--nocapture"])
+            .env_clear().env("HOME", &h).env("PATH", "")
+            .env("HACK_RUNTIME_BACKEND", "native").env(OBSERVE, &h)
+            .current_dir(&h).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(&path).ok(), before);
+        let start = out.stdout.iter().position(|b| *b == b'{').unwrap();
+        let report = serde_json::Deserializer::from_slice(&out.stdout[start..])
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["data"]["schema"], "hack.projects.observe.v1");
+        report["data"]["projects"].as_array().unwrap().clone()
+    };
     fs::remove_file(p.dir.join("docker-compose.yml")).unwrap();
     setup(&p, "before");
+    assert!(observe().is_empty());
     let candidate = Candidate::discover_installed(&h).unwrap();
     let signal = AtomicUsize::new(0);
     let path = respond(
@@ -101,7 +142,19 @@ esac"#,
         authority: &|| Some(()),
     };
     let cmd = CLI
-        .parse(&["up", "-d", "--env", "qa", "--profile", "ui"].map(Into::into))
+        .parse(
+            &[
+                "up",
+                "-d",
+                "--env",
+                "qa",
+                "--profile",
+                "ui",
+                "--path",
+                p.root.to_str().unwrap(),
+            ]
+            .map(Into::into),
+        )
         .unwrap();
     let doc = definition::settings(&p, &p.root).unwrap();
     assert!(matches!(
@@ -155,6 +208,12 @@ esac"#,
     assert_eq!(run.profiles, ["ui"]);
     assert_eq!(run.effective_env_name.as_deref(), Some("qa"));
     let owner = Lifetime::begin(&store, &run).unwrap();
+    assert!(
+        start
+            .remember_authored_up(&registry, &cmd, &store, &doc)
+            .is_none()
+    );
+    assert!(!registry.join("projects.json").exists());
     let mut ready = view();
     ready["services"] = json!(["web"]);
     ready["completed"] = json!([]);
@@ -164,7 +223,16 @@ esac"#,
     let (run, reply) = start.boot(&mut store, &run, &owner).unwrap();
     assert!(reply.ready());
     environment::record(&store, &lock, &run, &review.input).unwrap();
+    start
+        .remember_authored_up(&registry, &cmd, &store, &doc)
+        .unwrap();
     lock.release().unwrap();
+    let rows = observe();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "shop");
+    assert_eq!(rows[0]["engine"], "native");
+    let id = rows[0]["project_id"].as_str().unwrap();
+    assert!(!id.is_empty());
     assert!(matches!(
         authored::select(&cmd, &client, &doc),
         Some(authored::Decision::Direct)
@@ -262,6 +330,9 @@ esac"#,
         .unwrap()
         .ok()
         .unwrap();
+    let after = observe();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["project_id"], id);
     let sent: Value = serde_json::from_slice(&fs::read(h.join("request-down")).unwrap()).unwrap();
     assert_eq!(sent["timeout_ms"], 45_000);
     assert_eq!(stopped.graceful, Some(true));

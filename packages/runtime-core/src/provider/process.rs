@@ -112,14 +112,18 @@ enum ExitWatch {
 }
 
 pub fn spawn(command: &mut Command) -> Result<Running, CandidateError> {
-    start(command, exited)
+    start(command, exited, Stdio::null())
 }
 
 /// [`spawn`] with the blocking exit observation injected, so a test can take it away.
-fn start(command: &mut Command, observe_exit: fn(u32) -> bool) -> Result<Running, CandidateError> {
+fn start(
+    command: &mut Command,
+    observe_exit: fn(u32) -> bool,
+    stdin: Stdio,
+) -> Result<Running, CandidateError> {
     let child = spawn_child(
         command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )
@@ -412,7 +416,15 @@ fn completed_late() -> CandidateError {
 }
 
 pub fn capture(command: &mut Command, timeout: Duration) -> Result<Captured, CandidateError> {
-    let mut running = spawn(command)?;
+    capture_with_stdin(command, timeout, Stdio::null())
+}
+
+pub(super) fn capture_with_stdin(
+    command: &mut Command,
+    timeout: Duration,
+    stdin: Stdio,
+) -> Result<Captured, CandidateError> {
+    let mut running = start(command, exited, stdin)?;
     wait_within(&mut running, timeout, &MonotonicClock::new())
 }
 
@@ -1069,7 +1081,7 @@ mod tests {
 
     #[test]
     fn a_host_that_cannot_watch_for_the_exit_falls_back_to_polling() {
-        let unwatched = |script| start(&mut shell(script), |_| false).unwrap();
+        let unwatched = |script| start(&mut shell(script), |_| false, Stdio::null()).unwrap();
         let clock = MonotonicClock::new();
 
         let mut running = unwatched("printf out; exit 3");

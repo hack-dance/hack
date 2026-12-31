@@ -32,6 +32,15 @@ stops and restarts, newest first.
 A **service** is one part of a project, such as a web app, API or database. Each
 instance runs its own copy of every service.
 
+You can start a project without running `hack init` first. Once the services
+are ready, Native `hack up` tries to register a handwritten native-format
+project in the selected Hack home. Direct VM also does this for a project
+defined by a Compose file. Run
+`hack projects --observe --summary --json` from outside the checkout to check
+the saved entry. `hack down` keeps the project ID. Registration does not enable
+login startup or replace an existing project. If the name is taken or the
+registry is unavailable, use `--path` to select the checkout.
+
 In a Compose checkout, run `hack project target --json` to check which
 instance and environment overlay a command would use. Add `--service web`
 to check whether the project defines a service named `web`. The result

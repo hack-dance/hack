@@ -95,7 +95,10 @@ fn dispatch(
     let environment = cmd.path.starts_with("env ")
         || cmd.path.starts_with("secrets ")
         || cmd.path.starts_with("host ");
+    // Foreground hackd reads the inventory in this process. Activate the
+    // same home that a detached start passes to its child.
     let home_only = environment
+        || (cmd.path == "daemon start" && cmd.flag("foreground"))
         || cmd.path.starts_with("branch ")
         || cmd.path.starts_with("commands ")
         || matches!(

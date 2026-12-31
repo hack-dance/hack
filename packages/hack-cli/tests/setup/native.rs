@@ -94,6 +94,166 @@ fn separate_download_and_checkout_decisions_with_private_publication() {
     assert!(!again.sent(SHARE));
 }
 
+const AUTHORED: &[u8] = br#"{"schema_version":1,"name":"local_app","services":{"web":{"image":"example/web:1","mounts":[{"source":".","target":"/app","access":"read-only"}]}}}"#;
+
+/// Replace the Compose project with the format a default `hack init` writes.
+fn author(f: &Fixture) {
+    let dir = f.path.join("checkout/.hack");
+    fs::remove_file(dir.join("docker-compose.yml")).unwrap();
+    fs::write(dir.join("hack.config.json"), AUTHORED).unwrap();
+}
+
+fn check_grant(f: &Fixture) {
+    let path = grant(f);
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "version":1,"sharedSource":true,"projectRoots":[f.path.join("checkout")]
+        })
+    );
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn setup_offers_a_native_format_checkout_and_ignores_an_invalid_one() {
+    let f = fixture();
+    author(&f);
+    let mut tty = Pty::spawn(&mut offline(&f));
+    tty.until(|p| p.sent(SHARE));
+    assert!(tty.sent(grant(&f).to_str().unwrap()));
+    tty.send(b"y");
+    tty.expect_exit(0);
+    check_grant(&f);
+    fs::remove_dir_all(f.path.join(".config")).unwrap();
+    fs::write(
+        f.path.join("checkout/.hack/hack.config.json"),
+        br#"{"schema_version":1}"#,
+    )
+    .unwrap();
+    let mut tty = Pty::spawn(&mut offline(&f));
+    tty.expect_exit(0);
+    assert!(!tty.sent(SHARE));
+    assert!(!f.path.join(".config").exists());
+}
+
+/// The first request a start makes prepares the home. Record it and wait, so
+/// the test ends there. Any other engine leaves a marker.
+fn start_fixture() -> Fixture {
+    let f = project_fixture();
+    fs::write(
+        f.path.join("checkout/.hack/docker-compose.yml"),
+        "name: local_app\nservices:\n  web:\n    image: example/web:1\n",
+    )
+    .unwrap();
+    f.script(
+        "hack-native",
+        "echo \"$*\" >> \"$HOME/calls\"\nexec sleep 5",
+    );
+    for name in ["hack-vmm", "hack-image-store", "hack-vm-agent"] {
+        f.script(name, "exit 2");
+    }
+    for name in ["docker", "hack-cli-compat"] {
+        f.script(name, "touch \"$HOME/other\"; exit 75");
+    }
+    f
+}
+
+fn start(f: &Fixture, args: &[&str]) -> Command {
+    let mut command = f.cmd();
+    command
+        .current_dir(f.path.join("checkout"))
+        .env("HACK_RUNTIME_BACKEND", "native")
+        .env("HACK_NATIVE_HOME", f.path.join("uninitialized"))
+        .arg("up")
+        .args(args);
+    command
+}
+
+#[test]
+fn first_up_asks_once_before_any_runtime_request() {
+    for authored in [false, true] {
+        let f = start_fixture();
+        if authored {
+            author(&f);
+        }
+        let untouched = || {
+            for name in [".config", "calls", "other", "uninitialized"] {
+                assert!(!f.path.join(name).exists(), "{name}, authored {authored}");
+            }
+        };
+        for (key, refused) in [(b"\r", true), (b"n", true), (b"\x03", false)] {
+            let mut tty = Pty::spawn(&mut start(&f, &["--detach"]));
+            tty.until(|p| p.sent(SHARE));
+            assert!(tty.sent(grant(&f).to_str().unwrap()));
+            untouched();
+            tty.send(key);
+            tty.expect_exit(1);
+            assert_eq!(tty.sent("HACK_NATIVE_SHARED_SOURCE=1"), refused);
+            untouched();
+        }
+        let mut tty = Pty::spawn(&mut start(&f, &["--detach"]));
+        tty.until(|p| p.sent(SHARE));
+        untouched();
+        tty.send(b"y");
+        let calls = f.path.join("calls");
+        tty.until(|_| fs::read_to_string(&calls).is_ok_and(|s| s.contains("prepare-home")));
+        check_grant(&f);
+        assert!(!f.path.join("other").exists());
+        drop(tty);
+        // The saved grant answers the next start.
+        fs::remove_file(&calls).unwrap();
+        let mut tty = Pty::spawn(&mut start(&f, &["--detach"]));
+        tty.until(|_| fs::read_to_string(&calls).is_ok_and(|s| s.contains("prepare-home")));
+        assert!(!tty.sent(SHARE));
+    }
+}
+
+#[test]
+fn up_never_asks_when_it_cannot_or_when_settings_already_decide() {
+    let f = start_fixture();
+    author(&f);
+    let refuse = |command: &mut Command| {
+        let mut tty = Pty::spawn(command);
+        tty.expect_exit(1);
+        assert!(!tty.sent(SHARE));
+        assert!(tty.sent("HACK_NATIVE_SHARED_SOURCE=1"));
+        assert!(!f.path.join("calls").exists());
+    };
+    refuse(&mut start(&f, &["--json"]));
+    refuse(&mut start(&f, &["--no-interactive"]));
+    refuse(start(&f, &[]).env("HACK_NATIVE_SHARED_SOURCE", "0"));
+    assert!(!f.path.join(".config").exists());
+    let path = grant(&f);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    let declined = serde_json::json!({
+        "version":1,"sharedSource":false,"projectRoots":[f.path.join("checkout")]
+    })
+    .to_string();
+    fs::write(&path, &declined).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    refuse(&mut start(&f, &[]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), declined);
+}
+
+#[test]
+fn a_checkout_edited_at_the_up_prompt_receives_no_grant() {
+    let f = start_fixture();
+    author(&f);
+    let mut tty = Pty::spawn(&mut start(&f, &["--detach"]));
+    tty.until(|p| p.sent(SHARE));
+    let file = f.path.join("checkout/.hack/hack.config.json");
+    let other = String::from_utf8(AUTHORED.to_vec()).unwrap();
+    fs::write(file, other.replace("local_app", "someone_else")).unwrap();
+    tty.send(b"y");
+    tty.expect_exit(1);
+    assert!(tty.sent("Nothing was started."));
+    for name in [".config", "calls", "other"] {
+        assert!(!f.path.join(name).exists());
+    }
+}
+
 #[test]
 fn decline_or_cancel_cannot_run_the_installer() {
     let f = fixture();

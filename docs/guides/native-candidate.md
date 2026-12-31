@@ -1791,6 +1791,14 @@ On an older release without that hint, run its native executor with
 `--candidate-root <original-native-home> runtime down --json`. Preserve the home for
 its retained data, then prepare a fresh home for the new build.
 
+After `down` leaves the shared pool idle, a background worker waits 15 seconds
+before releasing guest memory. Once the guest confirms the release, the worker
+waits another 15 minutes. A new start cancels the timer. A paused project
+still counts as live. Before stopping the VM, Hack checks for users again
+and runs the usual storage trim if enough space was freed. The next `up`
+restarts the pool with its retained disks. This is best effort. If the worker
+exits or cannot confirm the pool is idle, you can still stop it manually.
+
 A failed `up` can leave the native VM pool running, and the failure message says how to
 stop it: once no other native project uses the pool, run `runtime down --json` on the
 native home. `runtime status --json` shows whether it runs. Its `graph_runs` field counts
@@ -2019,11 +2027,13 @@ provider pin note above), so prepare the new files in a fresh candidate home.
 | `libnftnl-1.3.1-r0.apk` | `8b31395671e910c294d7f0e29d3ac3c7efe9d89264db255f39aa9944dd4b6cac` |
 | `libxtables-1.8.13-r0.apk` | `7535f18d9c7229178bc5e3809e5fea171033e33dfa054d88846512e1f25eefa8` |
 
-At each pool's first start the guest installs these files from the private copy and reads
-only its installed package database: it never contacts a package repository, so pools
-without internet access start the same way. An install that a failed first start
-interrupted resumes on the next start; a guest receipt that names another pool or package
-set is refused.
+At startup the guest checks its networking tools receipt. If it needs to install
+the packages, Hack sends the compressed APKs directly from the private copy.
+The guest verifies each complete archive against its pinned hash and signature
+before installation, then records and checks the installed files. It never contacts
+a package repository, so pools without internet access start the same way.
+An interrupted install resumes on the next start. The guest refuses a receipt
+that names another pool or package set.
 
 All APKs are validated before candidate state is changed. Installation publishes a
 complete private directory atomically; an existing installation is revalidated and
@@ -3540,7 +3550,8 @@ are resolved on each call; a warm explicit digest needs no registry request.
 It accepts the [image policy flags](#registry-image-acquisition-without-docker).
 The cache holds at most 64 archives within its configured budget (16 GiB by
 default). When publishing a verified archive would exceed either limit, the cache
-evicts the least recently used unreferenced archives until it fits. Recorded runs,
+evicts unreferenced archives with a verified Direct EROFS copy first, then
+other unreferenced archives. Each group uses least recently used order. Recorded runs,
 retained graphs and active archive readers protect their entries. If they leave
 too little room, `image_archive_cache_budget` reports the incoming and protected
 byte counts. Incomplete or conflicting entries require inspection.

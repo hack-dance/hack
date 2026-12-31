@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "Hack-owned libkrun VMM loader, elastic memory controller, and power state machine"
+description = "Hack-owned libkrun VMM loader and runner for machines and stacks"
 
 [lib]
 name = "hack_vmm"

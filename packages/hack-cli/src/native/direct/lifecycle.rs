@@ -12,12 +12,17 @@ use crate::{
     activity::Lifecycle,
     authored::timings::{Destination, Timeline, Timings},
     inputs::absent,
-    native::share,
+    native::{
+        setup::consent::{self, Answer},
+        share,
+    },
 };
 use std::process::ExitCode;
 use std::time::Instant;
 
 const SHARE: &str = "Native foreground up requires HACK_NATIVE_SHARED_SOURCE=1 or sharedSource in the native machine settings to share this exact project, including ignored files. Grant that share and run the command again.";
+
+const UNSAFE_GRANT: &str = "The checkout or machine settings changed or are unsafe. Could not confirm a source grant. Nothing was started.";
 
 struct Active {
     status: Status,
@@ -41,6 +46,62 @@ struct Request<'a> {
     local: Option<&'a super::directories::Plan>,
     initial: Option<&'a crate::config::GraphPlan>,
     build: Option<&'a prepare::BuildPlan>,
+}
+
+impl Start<'_> {
+    fn remember_compose_up(
+        &self,
+        root: &Path,
+        cmd: &Invocation,
+        store: &Store,
+        compose: &super::Compose,
+    ) -> Option<()> {
+        if store.authored() || store.run()?.direct.phase != super::Phase::Running {
+            return None;
+        }
+        let project = self.client.project;
+        let source = self.review.input.compose()?;
+        // Use the same settings as an in-project list. A different document
+        // after launch must not introduce a project under the old name.
+        crate::project::registration::ready_up(
+            root,
+            cmd,
+            project,
+            &compose.settings,
+            self.client.signal,
+            || {
+                self.lock.check()?;
+                self.client.check(store)?;
+                (super::input::document(project)?.0 == source.original
+                    && super::Compose::settings(project, project.origin(cmd))? == compose.settings)
+                    .then_some(())
+            },
+        )
+    }
+
+    #[cfg(direct_authored)]
+    pub(super) fn remember_authored_up(
+        &self,
+        root: &Path,
+        cmd: &Invocation,
+        store: &Store,
+        doc: &serde_json::Value,
+    ) -> Option<()> {
+        if !store.authored() || store.run()?.direct.phase != crate::saved::direct::Phase::Running {
+            return None;
+        }
+        crate::project::registration::authored_up(
+            root,
+            cmd,
+            self.client.project,
+            doc,
+            self.client.signal,
+            || {
+                self.lock.check()?;
+                self.client.check(store)
+            },
+        )
+    }
 }
 
 impl Request<'_> {
@@ -236,6 +297,20 @@ impl Request<'_> {
             }
         };
         if matches!(result, Outcome::Running(_))
+            && cmd.path == "up"
+            && let Some(root) = crate::project::registration::home()
+        {
+            let _ = match self.definition {
+                Definition::Legacy(compose) => {
+                    change.remember_compose_up(&root, cmd, store, compose)
+                }
+                #[cfg(direct_authored)]
+                Definition::Authored { doc, .. } => {
+                    change.remember_authored_up(&root, cmd, store, doc)
+                }
+            };
+        }
+        if matches!(result, Outcome::Running(_))
             && let Some(source) = review.input.compose()
             && let Some(notice) =
                 source
@@ -344,6 +419,27 @@ pub(super) fn run(
             ));
         }
         if !share::direct(&project.root, definition.name(), home)? {
+            let current = || {
+                (client.validate)().is_some()
+                    && Definition::read(cmd, project)
+                        .is_some_and(|latest| latest.name() == definition.name())
+            };
+            // The dashboard owns its terminal and reports the refusal itself.
+            let answer = dashboard.is_none().then(|| {
+                consent::at_start(cmd, project, definition.name(), client.signal, &current)
+            });
+            match answer.flatten() {
+                // Read every input again. The prompt can stay open for a long
+                // time. The settings now exist, so this cannot ask twice.
+                Some(Ok(Answer::Granted)) => {
+                    return run(cmd, exe, client, Instant::now(), None, None);
+                }
+                Some(Ok(Answer::Unsafe)) => {
+                    return Some(output::closed(false, UNSAFE_GRANT));
+                }
+                Some(Err(code)) => return Some(Ok(code)),
+                Some(Ok(Answer::Declined | Answer::Kept)) | None => (),
+            }
             let message = if definition.legacy().is_some() {
                 crate::native::machine::share_guidance(definition.name(), &cmd.path)?
             } else {
@@ -537,3 +633,6 @@ pub(super) fn run(
     activity.finish(&result, cmd);
     Some(result)
 }
+
+#[cfg(test)]
+mod inventory_test;

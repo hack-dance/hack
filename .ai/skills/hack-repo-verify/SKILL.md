@@ -71,6 +71,18 @@ cargo build --locked --manifest-path packages/lifecycle-supervisor/Cargo.toml --
 HACK_TEST_REQUIRE_SUPERVISOR=1 HACK_TEST_SUPERVISOR_BINARY="$PWD/.hack-local/target/lifecycle-integration/debug/hack-lifecycle-supervisor" bun test tests/autostart-lifecycle-intent.test.ts tests/lifecycle-supervisor-controller.test.ts
 ```
 
+When bundle contents change, test candidate daemons with the release layout and
+every shipped CLI present. Identify the daemon owner by its executable path.
+
+In CLI reap tests, wait for a complete, newline-terminated PID before sending
+the signal and starting the exit deadline. Check that a delayed PID still passes
+and that omitting the signal trips the deadline.
+
+For foreground Compose shutdown, test a client that exits 0 on the first interrupt
+while services keep running. Check the project's container IDs before fixture
+teardown, as in `attached_interrupt_waits_for_survivors_when_compose_exits_early`
+in [the lifecycle tests](../../../packages/hack-cli/tests/compose_lifecycle.rs).
+
 For desktop release-unit checks, run Cargo from `apps/desktop`. Both mise and
 rustup read [the desktop toolchain](../../../apps/desktop/rust-toolchain.toml).
 Clear an inherited `RUSTUP_TOOLCHAIN` when using rustup. Check `rustc --version`
@@ -121,6 +133,10 @@ For native lifecycle regressions, choose the boundary the change affects:
 - For receipt-pinned guest helpers, exercise a warm cache after the staged file
   vanishes, and reboot into a newer bundle with guest tmpfs cleared. Verify exact
   helper identity or refusal before allocation.
+- If Native provisioning returns `guest_command_failed`, check the guest networking
+  tool inventory for names that differ only by case. They collide when staged on
+  a case-insensitive filesystem. Record the filesystem and host load with each
+  restart measurement.
 
 After merging runtime changes, run the whole `bun run test:local` suite on the
 merged tree, not only the previously touched test filters. A clean text merge can
@@ -254,6 +270,27 @@ pinned corpus published for that version.
 | Resource/performance claims | [performance skill](../hack-repo-performance/SKILL.md), matched workload and measured boundaries |
 | Bun runtime crashes | Read-only history: `bun run ci:bun-crash-census -- --since <UTC> --until <UTC>` (failed test-suite job logs: every `test shard i/n` job, or the `test` job of a run from before the split, since `test` is now the logless fan-in; `--scan-passing` for all; `--job NAME` selects by exact name or a `*` pattern such as `"test shard *"`; a `warning:` line means no job matched or a selected job ran no Bun, so its zero is not evidence). Matched reproduction: the gated [experiment](../../../.github/workflows/bun-crash-experiment.yml), which spends hosted macOS minutes and needs an explicit go-ahead; never loop on a shared host. Its default `focused` mode loops `tests/native-https-owner.test.ts` (where both original segfaults happened); `full` needs a budget of at least 40 minutes because one full suite takes 30-35. A run never starts unless its estimate fits the remaining budget, so read `summary.json` for the verdict and per-mode crash, failure and skipped-for-budget counts. Both share [the classifier](../../../scripts/lib/bun-crash-classify.ts) |
 
+For preview discovery, give Native and Compose separate synthetic homes. Use a
+Native fixture that has never run `init`. Both `init` and a seeded registry can
+hide a missing registration. With Native selected, run `hack up --path <checkout>`.
+Before any other project read, run `hack projects --json` from outside the
+checkout. Record the project's ID and check that the same ID is listed after
+`down`. Test a missing working directory separately from a missing executable.
+
+Before counting projects, check the response shape. `hack projects --json`
+returns `.projects`. For `hack projects --observe --json`, require `.ok` to be
+`true`, `.data.schema` to be `hack.projects.observe.v1` and `.data.projects` to
+be an array. Reading `.projects` there can silently turn a missing field into a
+zero count. Match each fixture's `project_id` across both listings and the
+registry entry's `id` in the same home. If only the observation is empty,
+investigate the discrepancy before reporting zero.
+
+For Linux sign-in cleanup, run a real short-lived helper and trace only the
+isolated fixture CLI. Cover a failed first group signal, an injected `EPERM`
+while the helper is still alive and the `ps` fallback in separate cases. In each
+case, verify that the helper stops before cleanup returns. A cancellation
+message alone cannot establish that the helper stopped.
+
 Recovery tests that inject `recoverHttps` do not prove shared HTTPS owner release. Use a killed-frontend regression
 spanning project recovery and the real owner socket with fake runtime dependencies; assert lease release, completed
 recovery and subsequent startup, then qualify that routed recovery scenario on Apple Silicon.
@@ -272,6 +309,10 @@ failure, cancellation and missing evidence for a selected job.
 A required-check success notification or empty/successful `statusCheckRollup` does not prove full CI completion.
 Match the `pull_request` CI workflow's `headSha` to the PR head and require `status: completed`, `conclusion: success`,
 alongside every visible check and review thread; a queued or absent workflow leaves exact-head CI unverified.
+
+A `ci:mac` PR can prove a cold Apple Silicon build finishes. To verify cache
+saves and Intel builds, dispatch full CI on the branch and check both results.
+Verify the cache restore separately on a subsequent run.
 
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
 light PRs run the four Linux shards and report deferred macOS paths.

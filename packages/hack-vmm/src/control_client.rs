@@ -1230,8 +1230,7 @@ struct MockControlState {
     injected_errors: BTreeMap<String, String>,
 }
 
-/// Deterministic in-memory mock implementing [`ControlTransport`] for host
-/// unit and supervisor integration tests.
+/// Deterministic in-memory mock implementing [`ControlTransport`] for host tests.
 #[derive(Debug)]
 pub struct MockControlClient {
     state: Mutex<MockControlState>,

@@ -99,9 +99,17 @@ active services even if the running VM has no HTTPS listener.
 If a probe fails after a restart, check `hack ps` and `hack logs` before
 retrying. The services may already have restarted.
 
-Run setup from a Compose project in a terminal to grant its directory to the VM.
+Run setup from a project in a terminal to grant its directory to the VM.
 Setup asks separately before creating the first machine settings file. A source
-share includes ignored files.
+share includes ignored files. In .41, setup offers this only to a project with a
+Compose file.
+
+After .41, the first `hack up` in a terminal asks the same question for a
+Compose or native-format project that can use a Direct VM. It asks before it
+starts anything, and the default answer is no. A yes saves the grant for this
+checkout. With `--json`, with `--no-interactive` or without a terminal, `up`
+never asks and prints how to grant access. It also never asks when
+`HACK_NATIVE_SHARED_SOURCE` is set or the project already has machine settings.
 
 To run several granted checkouts together in the shared pool, prepare their folders before the next
 boot. Once the first project has created the development pool, run ordinary

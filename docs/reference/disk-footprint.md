@@ -75,6 +75,22 @@ the native host image archive store separately from other provider artifacts.
 The report includes file sizes and allocated bytes. It does not identify which
 archives can be removed.
 
+The [archive cache](../../packages/runtime-core/src/provider/image_ensure.rs)
+holds up to 64 entries and defaults to 16 GiB. When a new archive needs room,
+Hack first evicts eligible archives that have a verified Direct EROFS copy
+still in the store. Within each group it removes the least recently used
+archives first. Recorded runs, retained graphs and active readers keep their
+archives.
+
+The [Direct image store](../../packages/runtime-core/src/provider/direct_project/reclaim.rs)
+has a separate 16 GiB target. After a successful Direct `up` or `down`, Hack
+can remove unreferenced blobs and the oldest unpinned images. The last
+selection stays pinned across stops for offline starts. Retained builds
+and current tag selections also keep their images. Pins can exceed the
+target. Cleanup skips a busy store or uncertain ownership, including an
+older project without a recorded selection, until a later start records it.
+A cleanup failure leaves the command result unchanged.
+
 | Location | Writer and owner | Growth bound | Cleanup and interrupted operations |
 | --- | --- | --- | --- |
 | Native preview channel `~/.hack-next/versions/<version>` | [Channel installer](../../scripts/installer/channel.ts). A receipt binds each bundle and its per-version CLI and native homes. | The selection reader accepts at most 256 registered versions. This is a validation limit. Retained versions can contain their own VM disks. | Installer recovery preserves published versions and their homes. An interrupted install can leave an unselected version for validation. |

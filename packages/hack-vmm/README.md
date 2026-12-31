@@ -1,8 +1,7 @@
 # `hack-vmm`
 
 Hack v5.1 uses this crate to load `libkrun`, configure VMs, build initramfs
-archives and run machines and stacks. The crate also contains memory and power
-policies exercised by tests.
+archives and run machines and stacks.
 
 For real Linux x86_64 KVM setup, measured component boundaries and remaining CLI
 integration gaps, see the [Linux development runbook](../../docs/native/linux-kvm.md).
@@ -16,9 +15,7 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 | `src/host.rs` | The supported host table, guest CPU and image platform selection, KVM access, and the agent's ELF and reported architecture checks (`hack-vmm host-check`). |
 | `src/control_client.rs` | Bounded Unix socket client for the pinned `libkrun` text protocol. Custom transports and `MockControlClient` exercise the wider `ControlTransport` contract. |
 | `src/initramfs.rs` | Pure-Rust SVR4 `070701` `newc` CPIO initramfs builder (`InitramfsBuilder`, `build_agent_initramfs`), deterministic gzip compression (`.cpio.gz` with `mtime = 0`), atomic temp-file + `sync_all` + rename publication, FIPS 180-4 SHA-256 reporting, and strict archive verifier (`verify_newc_cpio`). |
-| `src/memory_controller.rs` | `MemoryController` computes reclaim, memory and vCPU actions from guest telemetry and host pressure in tests. |
-| `src/power.rs` | `PowerController` models idle freeze, thaw and clock sync in tests. |
-| `src/supervisor.rs` | `VmmSupervisor` exercises both policies with a guest session and an optional control transport in tests. |
+| `src/host_pressure.rs` | Samples host memory pressure for live boot reports. |
 | `src/main.rs` | `hack-vmm` CLI (`version`, `inspect-abi`, `validate-config`, `build-initramfs`, `boot [--dry-run]`). |
 
 ## Key Invariants
@@ -63,27 +60,15 @@ custom peers. The client never retries in another format.
 - Strict boundary validation rejects empty tags/paths/IDs, `initial_memory_mib > max_memory_mib`, `initial_vcpus > max_vcpus`, duplicate disk IDs / share tags / vsock ports, reserved vsock port `0`, and Unix socket paths (`vsock_ports` and `control_socket`) exceeding macOS's `103`-byte `sockaddr_un.sun_path` limit.
 - `VmmLauncher::configure` never walks VirtioFS host directories before boot; shares are validated as strings and registered directly with `krun_add_virtiofs`.
 
-### 5. Memory policy in tests
+### 5. Machine and stack memory
 
 The machine and stack builders set initial and maximum RAM to the same
-configured size. Neither runner starts `VmmSupervisor` or its controllers.
-The direct stack runner uses a separate `HINT_FREE` exchange to ask the guest
-to release free pages. That sweep does not set a balloon target.
+configured size. The direct stack runner uses `HINT_FREE` to ask the guest
+to release free pages. This sweep leaves the balloon target unchanged.
+The live boot probe reports host memory pressure for diagnostics. It does
+not resize VMs or pause them when idle.
 
-In tests, `MemoryController` waits 15 seconds after workloads stop under normal
-host pressure before requesting reclaim. Higher pressure can bypass the wait.
-The supervisor passes an **active memory** target to its transport. The test
-peers implement that contract. Sending the same number as a balloon target
-would reverse the intended direction of the adjustment.
-
-### 6. Power policy in tests
-
-`PowerController` models quiescing and freezing after an idle delay (60 seconds
-by default), then thawing and syncing the guest clock on socket activity.
-Tests drive those transitions and acknowledgements explicitly. The machine
-and stack runners do not automatically pause idle VMs through this policy.
-
-### 7. Per-boot guest agent
+### 6. Per-boot guest agent
 
 Runtime-managed `machine start` takes `--boot-agent PATH AGENT_SHA256 MACHINE_SHA256`.
 The hashes cover the actual agent bytes and the exact audited `machine.json`.

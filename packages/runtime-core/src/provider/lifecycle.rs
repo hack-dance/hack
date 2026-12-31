@@ -3634,11 +3634,22 @@ pub fn down(candidate: &Candidate, on_live: LiveRuns) -> Result<RuntimeStatus, C
 /// stopped. The second check is a second guard, should a receipt ever turn live
 /// without the lease; it costs one read of the receipts.
 pub(super) fn stop_idle_pool(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
+    stop_idle_pool_if(candidate, || Ok(()))
+}
+
+/// Recheck the caller's authority under the same lease as both idle checks, trim and stop.
+fn stop_idle_pool_if(
+    candidate: &Candidate,
+    check: impl Fn() -> Result<(), CandidateError>,
+) -> Result<RuntimeStatus, CandidateError> {
     crate::timings::measure(crate::timings::Step::VmStop, None, |_| {
         // `require_idle` refuses any live run itself, at both of its checks.
         down_observed(
             candidate,
-            Some(&|| pool_users::require_idle(&candidate.state_root)),
+            Some(&|| {
+                check()?;
+                pool_users::require_idle(&candidate.state_root)
+            }),
             LiveRuns::Interrupt,
         )
     })
@@ -5195,10 +5206,10 @@ mod tests {
     /// Every active line of the executable cache script, in order. None of them runs a file
     /// from the cache or from the share: each command is a shell word or a fixed utility
     /// (`test`, `cat`, `findmnt`, `stat`, `mountpoint`, `mkdir`, `mount`, `sha256sum`, `cut`,
-    /// `chmod`, `printf`). A change to the script must change this list, and whoever
+    /// `chmod`, `fadvise`, `printf`). A change to the script must change this list, and whoever
     /// changes it answers for that property. An exact list is used because a reader of shell
     /// words cannot be made tight without parsing quotes, comments and substitutions.
-    const CACHE_SCRIPT_LINES: [&str; 49] = [
+    const CACHE_SCRIPT_LINES: [&str; 50] = [
         "set -eu",
         r#"test "$#" = 4"#,
         r#"for digest in "$3" "$4"; do"#,
@@ -5237,6 +5248,7 @@ mod tests {
         r#"mount -o remount,ro "$cache""#,
         "for name in runc docker-init; do",
         "path=/opt/hack-engine/$name",
+        r#"/usr/bin/fadvise -a dontneed "$path" >/dev/null 2>&1 || :"#,
         r#"mount --bind "$cache/$name" "$path""#,
         r#"mount -o remount,bind,ro "$path""#,
         r#"test "$(findmnt -n -o FSTYPE --mountpoint "$path")" = tmpfs"#,
@@ -5287,16 +5299,19 @@ mod tests {
         // nothing to compare: no command whose failure the shell would not see stands
         // between the copy and its digest.
         assert_eq!(script.matches(" > ").count(), 1);
-        assert_eq!(script.matches('|').count(), 2);
+        // Only the optional advice may fail without stopping the script.
+        assert_eq!(script.matches("||").count(), 1);
+        assert_eq!(script.matches('|').count(), 4);
         assert_eq!(script.matches("| cut -d ' ' -f 1)").count(), 2);
         // The loop the other cache tests replay is these lines of the script.
         let replayed: Vec<&str> = cache_copy_loop().lines().map(str::trim).collect();
         assert_eq!(replayed, CACHE_SCRIPT_LINES[28..35]);
         let read_only = position(r#"mount -o remount,ro "$cache""#);
+        let advise = position(r#"/usr/bin/fadvise -a dontneed "$path" >/dev/null 2>&1 || :"#);
         let bound = position(r#"mount --bind "$cache/$name" "$path""#);
         let hashed = position(r#"test "$(sha256sum "$path" | cut -d ' ' -f 1)" = "$expected""#);
         let confirmed = position("printf 'engine-exec-cache-v1");
-        assert!(executable < read_only && read_only < bound);
+        assert!(executable < read_only && read_only < advise && advise < bound);
         assert!(bound < hashed && hashed < confirmed);
     }
 

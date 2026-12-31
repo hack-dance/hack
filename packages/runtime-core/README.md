@@ -1919,7 +1919,15 @@ opt-in experiment:
 - **Post-down idle reclaim (default ON)**: when a cleanup connection transitions
   the pool from live runs to idle, `memory_return` schedules a 15-second
   debounced `drop_caches=3` + `compact=1` release, cancelled by any new work
-  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`).
+  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`). The worker
+  reserves a stop handle before dispatch so even a start during the guest
+  call can cancel the stop while preserving the reclaim fence. After the guest
+  confirms release, the same worker waits 15 minutes without either lock.
+  It keeps an open handle to `idle-stop.pending`. A start unlinks the file,
+  so even a new timer on the same boot cannot revive the old one. Under the
+  stop lease, `stop_idle_pool_if` rechecks the handle, boot, reclaim fence and
+  pool users before the usual trim and shutdown. Sleeping projects count as
+  live. A worker that exits leaves no timer another process can replay.
 - **Quiescent cold-phase release (default ON)**: immediately after a cold image
   import (`image_load.rs` / `image_ensure.rs`) or a non-reused BuildKit build
   (`image_build.rs`, when not canceled) drops its image/build fence,
@@ -1955,8 +1963,14 @@ isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's
-background mode, after the engine answers and before the pool is recorded as running. It
-does two things. It sets the guest kernel's free page reporting to 16 KiB blocks (order
+background mode, after the engine answers and before the pool is recorded as running.
+Once per boot it asks Linux to release unused clean pages of the read-only `dockerd`,
+`containerd` and `docker` files with `fadvise -a dontneed`. Earlier,
+[`guest-runc-cache.sh`](src/provider/guest-runc-cache.sh) makes the same request for
+the original `runc` and `docker-init` files before binding their verified tmpfs copies.
+Missing or refused advice is harmless. Neither step drops the pool's entire page cache.
+
+The background job sets the guest kernel's free page reporting to 16 KiB blocks (order
 2) instead of the default 2 MiB, so freed memory in smaller pieces is handed back to the
 host. And it compacts guest memory (without dropping caches) after the guest has been
 quiet for three 10-second windows in a row (30 s, each under 15% of one CPU busy), giving

@@ -9,7 +9,7 @@ use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const IMAGE_STORE_BINARY_ENV: &str = "HACK_IMAGE_STORE_BINARY";
 const IMAGE_STORE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -85,6 +85,7 @@ pub struct StackImagePlan {
 #[derive(Debug, Clone)]
 pub struct ImageStoreCli {
     binary: PathBuf,
+    deadline: Option<Instant>,
 }
 
 impl ImageStoreCli {
@@ -103,7 +104,7 @@ impl ImageStoreCli {
                         ),
                     ));
                 }
-                return Ok(Self { binary: path });
+                return Ok(Self::from_binary(path));
             }
         }
         let mut search = Vec::new();
@@ -122,7 +123,7 @@ impl ImageStoreCli {
         );
         for path in search {
             if path.is_file() {
-                return Ok(Self { binary: path });
+                return Ok(Self::from_binary(path));
             }
         }
         Err(CandidateError::new(
@@ -132,7 +133,18 @@ impl ImageStoreCli {
     }
 
     pub fn from_binary(binary: PathBuf) -> Self {
-        Self { binary }
+        Self {
+            binary,
+            deadline: None,
+        }
+    }
+
+    /// One shared time budget for all helpers in a best-effort maintenance pass.
+    pub(in crate::provider) fn maintenance(&self) -> Self {
+        Self {
+            binary: self.binary.clone(),
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+        }
     }
 
     pub fn binary(&self) -> &Path {
@@ -302,6 +314,7 @@ impl ImageStoreCli {
         max_bytes: Option<u64>,
         pinned_refs: &[String],
         dry_run: bool,
+        inventory: std::fs::File,
     ) -> Result<serde_json::Value, CandidateError> {
         let mut args = vec![
             "gc".to_owned(),
@@ -320,13 +333,31 @@ impl ImageStoreCli {
         if dry_run {
             args.push("--dry-run".to_owned());
         }
-        self.invoke_json(&args)
+        // GC never reads stdin. Pass the flock through exec so even a killed
+        // parent cannot admit a new launch while this child still unlinks.
+        self.invoke_with_input(&args, inventory.into())
     }
 
     fn invoke_json(&self, args: &[String]) -> Result<serde_json::Value, CandidateError> {
+        self.invoke_with_input(args, std::process::Stdio::null())
+    }
+
+    fn invoke_with_input(
+        &self,
+        args: &[String],
+        input: std::process::Stdio,
+    ) -> Result<serde_json::Value, CandidateError> {
+        let timeout = self.deadline.map_or(IMAGE_STORE_TIMEOUT, |end| {
+            end.saturating_duration_since(Instant::now())
+        });
+        if timeout.is_zero() {
+            return Err(CandidateError::new(
+                "image_maintenance_timeout",
+                "Image maintenance expired.",
+            ));
+        }
         let mut cmd = process::clean_command(&self.binary);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = process::capture(cmd.args(&arg_refs), IMAGE_STORE_TIMEOUT)?;
+        let output = process::capture_with_stdin(cmd.args(args), timeout, input)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]);
             return Err(CandidateError::new(

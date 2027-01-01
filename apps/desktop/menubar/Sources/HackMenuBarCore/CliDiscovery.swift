@@ -33,7 +33,10 @@ public enum CliDiscovery {
     }
 
     public static func readSavedCliPath(settingsFile: String) -> String? {
-        guard let data = FileManager.default.contents(atPath: settingsFile) else { return nil }
+        // Only owner-controlled settings can nominate a launcher outside PATH.
+        var hops = 64
+        guard checkSymlinkChain(settingsFile, uid: getuid(), remainingHops: &hops),
+              let data = FileManager.default.contents(atPath: settingsFile) else { return nil }
         guard let decoded = try? JSONDecoder().decode(DesktopSettings.self, from: data) else { return nil }
         guard let cli = decoded.cli, cli.hasPrefix("/") else { return nil }
         return cli
@@ -103,6 +106,16 @@ public enum CliDiscovery {
             }
         }
 
+        // Check the exact saved launcher before collapsing aliases. The manager
+        // resolves its channel relative to the path used to invoke it.
+        let saved = savedCliPath ?? desktopSettingsPath(home: home).flatMap { readSavedCliPath(settingsFile: $0) }
+        if let saved, saved.hasPrefix("/"), !saved.contains(":"), !saved.contains("\0"),
+           let name = saved.components(separatedBy: "/").last, name == "hack" || name == "hack-next",
+           fm.isExecutableFile(atPath: saved) {
+            candidates.removeAll { $0.path == saved }
+            candidates.insert(CliInstall(name: name, channel: name == "hack" ? .stable : .prerelease, path: saved), at: 0)
+        }
+
         var seenReal = Set<String>()
         var installs: [CliInstall] = []
         var rejected: [String] = []
@@ -122,16 +135,9 @@ public enum CliDiscovery {
             installs.append(candidate)
         }
 
-        let resolvedSaved: String? = savedCliPath ?? desktopSettingsPath(home: home).flatMap { readSavedCliPath(settingsFile: $0) }
-        let selected: CliInstall? = {
-            if let resolvedSaved {
-                let savedReal = canonicalPath(resolvedSaved) ?? resolvedSaved
-                if let match = installs.first(where: { $0.path == resolvedSaved || $0.path == savedReal || canonicalPath($0.path) == savedReal }) {
-                    return match
-                }
-            }
-            return installs.first(where: { $0.channel == .stable }) ?? installs.first
-        }()
+        let selected = installs.first { $0.path == saved }
+            ?? installs.first { $0.channel == .stable }
+            ?? installs.first
 
         return CliDiscoveryResult(installs: installs, selected: selected, rejected: rejected)
     }

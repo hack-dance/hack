@@ -149,7 +149,9 @@ jobs:
               fi
               while IFS= read -r -d '' path; do
                 case "$path" in
-                  scripts/lib/tla-runtime-models.ts|tests/models/*|packages/runtime-core/*|docs/*) ;;
+                  scripts/lib/tla-runtime-models.ts|packages/runtime-core/Cargo.lock) ;;
+                  */Cargo.toml|*/Cargo.lock) docker_exempt=false ;;
+                  tests/models/*|docs/*|packages/runtime-core/*|packages/hack-vmm/*|packages/hack-vm-protocol/*|packages/hack-vm-agent/*|packages/hack-image-store/*) ;;
                   *) docker_exempt=false ;;
                 esac
                 case "$path" in

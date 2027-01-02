@@ -1,12 +1,13 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { relative, resolve } from "node:path";
-import { COMPILER_HOSTS } from "../scripts/ci-change-scope.ts";
+import { COMPILER_HOSTS, pathKind } from "../scripts/ci-change-scope.ts";
 import {
   fullPushPlan,
   isDockerExemptDiff,
   planPullRequest,
   touchesCandidate,
   touchesCompilerHost,
+  touchesLinkedRuntimeCrate,
   touchesMacGuestCrate,
   touchesRustInput,
 } from "../scripts/ci-pr-plan.ts";
@@ -907,8 +908,9 @@ describe("PR matrix policy", () => {
   });
   test("subset partition retains all selected files and rejects invalid selections", async () => {
     const all = discoverTestFiles({ repoRoot });
+    // One file of each pool; a file that runs in both would be planned twice.
     const selected = [
-      "tests/ci-test-selection.test.ts",
+      "tests/templates.test.ts",
       "tests/native-authored-project-start.test.ts",
     ] as const;
     const pools = await classifyTestPools({ repoRoot, files: all });
@@ -927,6 +929,7 @@ describe("PR matrix policy", () => {
     expect([...linux.shards.flat(), ...mac.shards.flat()].sort()).toEqual(
       [...selected].sort()
     );
+    expect(linux.shards.flat()).toEqual([selected[0]]);
     expect(pools.macos).toContain(selected[1]);
     await expect(
       buildVerifiedPlan({
@@ -992,19 +995,105 @@ test("draft fan-ins fail explicitly even when the light set passes or scope is c
   }
 });
 
-test("Docker exception requires a nonempty diff entirely inside the four allowed inputs", () => {
+test("Docker exception requires a nonempty diff entirely inside the allowed inputs", () => {
   const paths = [
     "scripts/lib/tla-runtime-models.ts",
     "tests/models/example.tla",
     "packages/runtime-core/src/lib.rs",
+    "packages/runtime-core/Cargo.lock",
+    "packages/hack-vmm/src/stack_runner.rs",
+    "packages/hack-vm-protocol/src/client.rs",
+    "packages/hack-vm-agent/src/container.rs",
+    "packages/hack-image-store/src/main.rs",
     "docs/example.md",
   ];
   expect(isDockerExemptDiff(paths)).toBe(true);
+  for (const path of [
+    "packages/runtime-core/Cargo.toml",
+    "packages/hack-vmm/Cargo.toml",
+    "packages/hack-vmm/Cargo.lock",
+    "packages/hack-cli/src/main.rs",
+  ]) {
+    expect(isDockerExemptDiff([...paths, path])).toBe(false);
+  }
   expect(isDockerExemptDiff([...paths, "tests/docker-context.test.ts"])).toBe(
     false
   );
   expect(isDockerExemptDiff([])).toBe(false);
   expect(isDockerExemptDiff(null)).toBe(false);
+});
+
+/** Crates linked through normal dependencies; dev and build ones are not. */
+async function linkedCrates(crate: string, seen = new Set<string>()) {
+  if (seen.has(crate)) {
+    return seen;
+  }
+  seen.add(crate);
+  const manifest = Bun.TOML.parse(
+    await Bun.file(resolve(repoRoot, "packages", crate, "Cargo.toml")).text()
+  );
+  const tables = [manifest];
+  if (isRecord(manifest) && isRecord(manifest.target)) {
+    tables.push(...Object.values(manifest.target).filter(isRecord));
+  }
+  for (const table of tables) {
+    const dependencies = isRecord(table) ? table.dependencies : undefined;
+    for (const value of Object.values(
+      isRecord(dependencies) ? dependencies : {}
+    )) {
+      if (isRecord(value) && typeof value.path === "string") {
+        await linkedCrates(value.path.replace("../", ""), seen);
+      }
+    }
+  }
+  return seen;
+}
+
+test("every runtime crate linked into the CLI selects Docker on integration", async () => {
+  const linked = [...(await linkedCrates("hack-cli"))].filter(
+    (crate) => pathKind(`packages/${crate}/src/lib.rs`) === "runtime-core"
+  );
+  expect(linked.sort()).toEqual([
+    "hack-vm-protocol",
+    "hack-vmm",
+    "runtime-core",
+  ]);
+  const selection = {
+    mode: "selected",
+    reason: "fixture",
+    files: ["packages/db/tests/smoke.test.ts"],
+  } as const;
+  const docker = async (
+    path: string,
+    extra: { pullRequest?: boolean; e2e?: boolean; draft?: boolean }
+  ) =>
+    (
+      await planPullRequest({
+        repoRoot,
+        changed: [path],
+        draft: false,
+        full: false,
+        baseRef: "next",
+        selection,
+        ...extra,
+      })
+    ).docker_suite;
+  for (const crate of linked) {
+    const source = `packages/${crate}/src/lib.rs`;
+    expect(touchesLinkedRuntimeCrate(source)).toBe(true);
+    expect(await docker(source, { pullRequest: false })).toBe(true);
+    expect(await docker(source, { e2e: true })).toBe(true);
+    expect(await docker(source, { e2e: true, draft: true })).toBe(false);
+    expect(await docker(source, {})).toBe(false);
+  }
+  for (const path of [
+    "packages/runtime-core/README.md",
+    "packages/runtime-core/tests/local_contract.rs",
+    "packages/hack-image-store/src/main.rs",
+    "docs/a.md",
+  ]) {
+    expect(await docker(path, { pullRequest: false })).toBe(false);
+  }
 });
 
 test("static guards stay in the selected Linux pool for an ordinary test diff", async () => {

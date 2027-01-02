@@ -158,17 +158,47 @@ function shouldRunCandidate(opts: {
   );
 }
 
-/** Mirror the workflow’s exception for a complete, unlabeled diff into next. */
+/**
+ * Crates `packages/hack-cli` links into `dist/hack`, the binary Docker E2E runs.
+ * The coarse `runtime-core` scope has no Docker suite, so an admitted Docker
+ * tier needs this rule. Keep it equal to hack-cli's transitive path
+ * dependencies inside that scope; a test reads the manifests.
+ */
+export function touchesLinkedRuntimeCrate(path: string): boolean {
+  return (
+    /^packages\/(?:runtime-core|hack-vmm|hack-vm-protocol)\/(?!tests\/)/.test(
+      path
+    ) && !path.endsWith(".md")
+  );
+}
+
+/**
+ * Mirror the workflow’s exception for a complete, unlabeled diff into next.
+ * Manifests stay protected. The runtime-core lockfile is exempt because the
+ * CLI builds with its own lockfile.
+ */
 export function isDockerExemptDiff(paths: readonly string[] | null): boolean {
   return (
     Boolean(paths?.length) &&
     (paths?.every(
       (path) =>
         path === "scripts/lib/tla-runtime-models.ts" ||
-        /^(?:tests\/models|packages\/runtime-core|docs)\//.test(path)
+        path === "packages/runtime-core/Cargo.lock" ||
+        (/^(?:tests\/models|docs|packages\/(?:runtime-core|hack-vmm|hack-vm-protocol|hack-vm-agent|hack-image-store))\//.test(
+          path
+        ) &&
+          !/\/Cargo\.(?:toml|lock)$/.test(path))
     ) ??
       false)
   );
+}
+
+/** Whether an admitted Docker tier has anything in the diff to qualify. */
+function hasDockerInput(opts: {
+  readonly suite: boolean;
+  readonly changed: readonly string[] | null;
+}): boolean {
+  return opts.suite || opts.changed?.some(touchesLinkedRuntimeCrate) === true;
 }
 
 /** Match the independent workflow path guard for the dedicated Docker check. */
@@ -269,7 +299,8 @@ export async function planPullRequest(opts: {
     test_files: JSON.stringify(selection.files),
     test_shards: JSON.stringify([...macos, ...linux]),
     selection_mode: selection.mode,
-    docker_suite: e2e && coarse.suite,
+    docker_suite:
+      e2e && hasDockerInput({ suite: coarse.suite, changed: opts.changed }),
     resource_e2e: full || opts.changed?.some(touchesResourceInventory) === true,
     defer_macos: !mac,
     authored_macos: authoredMacos,

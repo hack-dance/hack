@@ -184,6 +184,24 @@ pub struct Owner {
     pub published: BTreeMap<String, Vec<u16>>,
 }
 
+impl Owner {
+    pub(super) fn retained_volumes(&self, root: &Path) -> Result<Vec<String>, CandidateError> {
+        if self.volumes.len() > 64 {
+            return Err(changed());
+        }
+        self.volumes
+            .iter()
+            .map(|(name, volume)| {
+                let key = format!("volume-{:x}", crate::Hex(Sha256::digest(name.as_bytes())));
+                if Directory::read(&root.join(&key))? != volume.directory {
+                    return Err(changed());
+                }
+                Ok(key)
+            })
+            .collect()
+    }
+}
+
 pub struct Enrollment {
     _lease: state::Lock,
     pub(super) root: PathBuf,

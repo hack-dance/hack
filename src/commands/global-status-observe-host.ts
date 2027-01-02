@@ -23,9 +23,41 @@ import type { Tri } from "./global-status-observe.ts";
 /** Bound for each Docker read after the initial `docker info` probe. */
 export const DOCKER_READ_TIMEOUT_MS = 5000;
 
-export function isServiceRunning(status: string): boolean {
+/** The proxy stack's service that serves routes; the stack is down without it. */
+export const PROXY_REQUIRED_SERVICE = "caddy";
+
+const UP_STATUS = /^(?:up|running)(?: |$)/;
+const NOT_SERVING = /\((?:paused|unhealthy)\)/;
+
+/**
+ * Whether Docker's status text says the container is up: `Up` or `Up ...` (or
+ * `running`, from older Compose), not marked paused or unhealthy. A
+ * healthcheck that is still starting counts as up.
+ */
+function isServiceRunning(status: string): boolean {
   const normalized = status.toLowerCase();
-  return normalized.includes("running") || normalized.includes("up");
+  return UP_STATUS.test(normalized) && !NOT_SERVING.test(normalized);
+}
+
+/**
+ * Whether a stack's `compose ps` rows describe a stack that is up: at least
+ * one row, every row up, and `requiredService` among them. `compose ps` leaves
+ * stopped containers out, so a missing row is the only sign of a stopped one.
+ */
+export function composeServicesUp(opts: {
+  readonly services: readonly {
+    readonly service: string;
+    readonly status: string;
+  }[];
+  readonly requiredService?: string;
+}): boolean {
+  const { services, requiredService } = opts;
+  return (
+    services.length > 0 &&
+    services.every((service) => isServiceRunning(service.status)) &&
+    (requiredService === undefined ||
+      services.some((service) => service.service === requiredService))
+  );
 }
 
 /**
@@ -124,6 +156,8 @@ export type ComposeObservation = {
  */
 export async function observeComposeStack(opts: {
   readonly composeFile: string;
+  /** The service without which the stack is not up. */
+  readonly requiredService?: string;
 }): Promise<ComposeObservation> {
   const problem = await stackProblem(opts.composeFile);
   if (problem) {
@@ -164,9 +198,10 @@ export async function observeComposeStack(opts: {
     ports: getString(entry, "Ports") ?? "",
   }));
   return {
-    ok:
-      services.length > 0 &&
-      services.every((service) => isServiceRunning(service.status)),
+    ok: composeServicesUp({
+      services,
+      requiredService: opts.requiredService,
+    }),
     error: null,
     services,
   };

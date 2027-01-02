@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, fs, time::Instant};
 
 const STORE_BUDGET: u64 = 16 * 1024 * 1024 * 1024;
 
-fn inventory(candidate: &Candidate, mode: i32) -> Result<fs::File, CandidateError> {
+pub(super) fn inventory(candidate: &Candidate, mode: i32) -> Result<fs::File, CandidateError> {
     let root = candidate.state_root.join("direct/projects");
     state::check_private_directory(&root)?;
     let file = fs::File::open(root).map_err(state::io)?;
@@ -42,7 +42,7 @@ pub(super) fn selecting(
 // A different run or an interrupted publication cannot authorize eviction.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection {
+pub(super) struct Selection {
     token: String,
     run: String,
     images: Vec<String>,
@@ -90,6 +90,37 @@ pub(super) fn after(
     result
 }
 
+pub(super) fn selection(
+    root: &std::path::Path,
+    owner: &ownership::Owner,
+) -> Result<Selection, CandidateError> {
+    let run = owner.run.as_ref().ok_or_else(changed)?;
+    // A partial write for the current boot makes its pin set uncertain.
+    // Previous attempts never reached start and cannot block a new run.
+    let prefix = format!("images-{run}-");
+    for file in fs::read_dir(root).map_err(state::io)? {
+        let name = file.map_err(state::io)?.file_name();
+        let name = name.to_str().ok_or_else(changed)?;
+        if name.starts_with(&prefix) && name.ends_with(".pending") {
+            return Err(changed());
+        }
+    }
+    let selection: Selection = state::read(&root.join("images.json"))?;
+    if selection.token != owner.token
+        || selection.run != *run
+        || !hex(run, 32)
+        || selection.images.is_empty()
+        || selection.disks.is_empty()
+        || selection
+            .images
+            .iter()
+            .any(|id| !id.strip_prefix("sha256:").is_some_and(|v| hex(v, 64)))
+    {
+        return Err(changed());
+    }
+    Ok(selection)
+}
+
 pub(super) fn collect(candidate: &Candidate, binary: &ImageStoreCli) -> Result<(), CandidateError> {
     let binary = binary.maintenance();
     let lease = inventory(candidate, libc::LOCK_EX)?;
@@ -105,40 +136,18 @@ pub(super) fn collect(candidate: &Candidate, binary: &ImageStoreCli) -> Result<(
         if !stacks.insert(stack) {
             return Err(changed());
         }
-        let Some(run) = owner.run else {
+        let Some(run) = owner.run.as_ref() else {
             if owner.phase != Phase::Idle || owner.plan.is_some() || !owner.services.is_empty() {
                 return Err(changed());
             }
             continue;
         };
-        // A partial write for the current boot makes its pin set uncertain.
-        // Previous attempts never reached start and cannot block a new run.
-        let prefix = format!("images-{run}-");
-        for file in fs::read_dir(&root).map_err(state::io)? {
-            let name = file.map_err(state::io)?.file_name();
-            let name = name.to_str().ok_or_else(changed)?;
-            if name.starts_with(&prefix) && name.ends_with(".pending") {
-                return Err(changed());
-            }
-        }
-        let selection: Selection = state::read(&root.join("images.json"))?;
-        if selection.token != owner.token
-            || selection.run != run
-            || !hex(&run, 32)
-            || selection.images.is_empty()
-            || selection.disks.is_empty()
-            || selection
-                .images
-                .iter()
-                .any(|id| !id.strip_prefix("sha256:").is_some_and(|v| hex(v, 64)))
-        {
-            return Err(changed());
-        }
+        let selection = selection(&root, &owner)?;
         if owner.phase != Phase::Idle {
             // GC also unlinks unindexed orphan blobs. A pin alone is not
             // sufficient if the index lost or redirected a live disk.
             let plan = binary.plan_stack(&store, &selection.images)?;
-            let current = Selection::new(&owner.token, &run, &plan);
+            let current = Selection::new(&owner.token, run, &plan);
             if current.images != selection.images || current.disks != selection.disks {
                 return Err(changed());
             }

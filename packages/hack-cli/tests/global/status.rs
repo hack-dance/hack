@@ -41,6 +41,8 @@ case "$1" in
             bad-id) echo '{"ID":"--help","Service":"caddy","Name":"edge","Status":"Up"}';exit 0 ;;
             control) printf '%s\n' '{"ID":"aaa","Service":"caddy","Name":"edge\u001b[2J","Status":"Up\u202eevil"}';exit 0 ;;
             malformed) echo '{invalid}'; echo '[]' ;;
+            caddy-stopped) echo '{"ID":"aaa","Service":"coredns","Name":"dns","Status":"Up 4 seconds"}'; exit 0 ;;
+            frozen) echo '{"ID":"aaa","Service":"caddy","Name":"edge","Status":"Up 4 seconds (Paused)"}'; exit 0 ;;
             paused) echo '{"ID":"aaa","Service":"caddy","Name":"edge","Status":"Exited (1)"}'; exit 0 ;;
         esac
         echo '{"ID":"aaa","Service":"caddy","Status":"Up 4 seconds","Name":"edge","Ports":"80/tcp"}' ;;
@@ -50,7 +52,11 @@ case "$1" in
         if [ "$CASE" = unreadable ];then echo 'not for stdout' >&2; exit 9;fi
         address=172.30.0.2
         if [ "$CASE" = drift ];then address=192.0.2.21;fi
-        printf '[{"Id":"aaa","Name":"/edge","Config":{"Labels":{"com.docker.compose.service":"caddy"}},"State":{"Running":true,"Restarting":false,"Paused":false},"NetworkSettings":{"Networks":{"hack-dev":{"IPAddress":"%s"}}}}]\n' "$address" ;;
+        service=caddy
+        if [ "$CASE" = caddy-stopped ];then service=coredns;address=172.30.0.53;fi
+        paused=false
+        if [ "$CASE" = frozen ];then paused=true;fi
+        printf '[{"Id":"aaa","Name":"/edge","Config":{"Labels":{"com.docker.compose.service":"%s"}},"State":{"Running":true,"Restarting":false,"Paused":%s},"NetworkSettings":{"Networks":{"hack-dev":{"IPAddress":"%s"}}}}]\n' "$service" "$paused" "$address" ;;
     network)
         test "$2" = ls
         if [ "$CASE" = network-timeout ];then exec /bin/sleep 30;fi
@@ -127,7 +133,11 @@ fn ordinary_status_uses_the_live_daemon_once_and_keeps_the_classic_shape() {
             .unwrap()
             .contains("--help")
     );
-    assert_eq!(check("paused")["summary"]["ok"], false);
+    for mode in ["paused", "caddy-stopped", "frozen"] {
+        let report = check(mode);
+        assert_eq!(report["summary"]["caddy_ok"], false, "{mode}");
+        assert_eq!(report["summary"]["ok"], false, "{mode}");
+    }
     assert_eq!(
         check("drift")["proxy_network"]["issues"][0]["problem"],
         "wrong_address"
@@ -519,6 +529,8 @@ fn compare_ordinary_text_and_json_for_local_stacks() {
         "missing",
         "network-error",
         "paused",
+        "caddy-stopped",
+        "frozen",
         "broken",
         "off",
         "leftover",

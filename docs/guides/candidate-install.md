@@ -485,6 +485,23 @@ and replace the old manager using the procedure below. Rollback selects the
 earlier executable against its recorded home. It cannot reverse a provider or
 application data format change.
 
+A Direct VM can use an installed home without ever starting the shared pool.
+The pool can still say `uninitialized` after `hack-next down`. Keep the stopped
+project's files, including its volume directories. If the manager reports
+“Uninitialized home contains runtime or unknown state”, check both versions
+and the home with `--manager status`. Use the verified standalone download and
+the `upgrade-manager` procedure below to replace an older manager. Running the
+old manager again cannot add the new check.
+
+For a switch between two installed versions that share this home, the manager
+uses the newer bundle to check the stopped Direct projects. Both versions must
+still pass their own pool checks. A busy worker, an incomplete shutdown or a
+changed ownership record prevents the switch. Leave the current selection
+and data intact. Finish the stop with the owning version and check its project
+status before retrying. If neither version supports this check, keep the current
+selection. This procedure does not authorize uninstalling a home with retained
+data or switching to an unrelated home.
+
 For example, a newer CLI can record which Docker daemon owns a native-format
 project running on Compose. After a rollback to `5.0.0-next.38`, `ps --json` on
 Compose can report “Native Compose state is unsafe or changed” even for a

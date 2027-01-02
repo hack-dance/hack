@@ -455,6 +455,15 @@ fn run() -> Result<(), CandidateError> {
             ["runtime", "setup", "inspect", "--json"] => {
                 return print_json(&hack_runtime_core::provider::setup::inspect_home(home)?);
             }
+            ["direct-vmm", "inspect-idle", "--json"] => {
+                hack_runtime_core::provider::direct_project::inspect_idle(
+                    home,
+                    std::io::stdin().lock(),
+                )?;
+                return print_json(
+                    &serde_json::json!({"protocol_version":1, "direct_idle":true, "home":home}),
+                );
+            }
             ["direct-vmm", "prepare-home", "--json"] => {
                 hack_runtime_core::provider::direct_project::prepare_home(home)?;
                 return print_json(&serde_json::json!({"prepared": true}));

@@ -190,3 +190,17 @@ state. Keep upgrade and rollback evidence separate. Repeat the marker check
 with each retained software selection and both creator histories. Retain data
 and report any older version's refusal. Switching the launcher alone does not
 prove rollback.
+
+Test the rollback **after** the first Direct VM has stopped, using the same
+installation and the same volume. Record the selected versions and their
+`native_home` values with `--manager status`. If the manager predates the
+Direct shutdown check, use the verified standalone manager to
+[replace the manager](../guides/candidate-install.md#rollback-recovery-and-replacing-the-manager)
+before switching. Check that this preserves the selection and home.
+
+Use `--manager rollback --version` with the retained version. Start the project,
+read the existing database marker and write a distinct second marker. Stop it,
+then use `--manager select --version` to return to the newer version. Verify
+both markers and stop the project again. Keep the receipts if a switch fails.
+A refusal while the project is running must leave both the selection and the
+project unchanged.

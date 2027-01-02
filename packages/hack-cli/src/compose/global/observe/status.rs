@@ -124,7 +124,7 @@ impl Client<'_> {
             return (json!({"ok":false, "error":message, "services":[]}), None);
         };
         let mut rows = lines(&bytes);
-        let services = Self::services(&rows);
+        let services = Self::services(name, &rows);
         // A row without an ID is still a displayed service. Only pass
         // actual IDs to the shared, strict Docker inspect argument check.
         rows.retain(|row| !value(row, "ID").is_empty());

@@ -13,6 +13,7 @@ import {
   rmSync,
   symlinkSync,
   truncateSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -316,6 +317,110 @@ esac
     expect(() => f.channel.requireQuiescent("5.0.0-next.1")).toThrow(
       "runtime or unknown state"
     );
+  }
+);
+
+fixtureTest(
+  "a stopped Direct project can switch in both directions with a verified same-home inspector",
+  async () => {
+    const { root, channel } = fixture({ quiescence: undefined });
+    const a = "5.0.0-next.41";
+    const b = "5.0.0-next.42";
+    const mode = join(root, "observation");
+    const calls = join(root, "inspections");
+    const native = (version: string) => `#!/bin/sh
+set -eu
+mode=$(cat '${mode}')
+case "$3 $4" in
+  "runtime status"|"runtime down")
+    if [ "$mode" = pool ] && [ '${version}' = '${a}' ]; then
+      echo '{"phase":"running","process_alive":true}'
+    else
+      echo '{"phase":"uninitialized","process_alive":false}'
+    fi ;;
+  "runtime setup")
+    case "$mode" in
+      error) exit 1 ;;
+      malformed) echo '{}' ;;
+      unsafe) echo '{"protocol_version":1,"direct_projects":true,"setup_only":false,"supported_host":true,"state":"unsafe_home"}' ;;
+      *) echo '{"protocol_version":1,"direct_projects":true,"setup_only":false,"supported_host":true,"state":"ready"}' ;;
+    esac ;;
+  "direct-vmm inspect-idle")
+    test '${version}' = '${b}' || exit 91
+    cat > '${calls}'
+    case "$mode" in
+      closed) exit 1 ;;
+      busy) echo '{"protocol_version":1,"direct_idle":false}' ;;
+      unknown) echo 'null' ;;
+      wrong) echo '{"protocol_version":1,"direct_idle":true,"home":"elsewhere"}' ;;
+      invalid) printf '{"protocol_version":2,"direct_idle":true,"home":"%s"}\n' "$2" ;;
+      *) printf '{"protocol_version":1,"home":"%s","direct_idle":true}\\n' "$2" ;;
+    esac ;;
+  *) exit 92 ;;
+esac
+`;
+    writeFileSync(mode, "idle");
+    // Keep the original pre-VMM installation as the home owner.
+    const old = "5.0.0-next.1";
+    for (const version of [old, a, b]) {
+      const input = fixtureArchive(
+        root,
+        version,
+        native(version),
+        undefined,
+        undefined,
+        { vmm: version !== old }
+      );
+      await channel.install(
+        version,
+        input.archive,
+        input.checksum,
+        version !== old
+      );
+    }
+    const original = channel.nativeHome(a);
+    expect(channel.nativeHome(old)).toBe(original);
+    expect(channel.nativeHome(b)).toBe(original);
+    const projects = join(original, ".hack-local/direct/projects");
+    const selection = join(channel.root, ".selection.json");
+    mkdirSync(join(original, ".hack-local"), { mode: 0o700 });
+    const before = readFileSync(selection);
+    expect(() => channel.select(a)).toThrow("runtime or unknown state");
+    mkdirSync(projects, { recursive: true, mode: 0o700 });
+    writeFileSync(join(projects, "marker"), "retained");
+    expect(() => channel.select(null)).toThrow("runtime or unknown state");
+    expect(() => channel.uninstall(true)).toThrow("runtime or unknown state");
+    expect(existsSync(calls)).toBe(false);
+    for (const failure of [
+      "error",
+      "malformed",
+      "closed",
+      "busy",
+      "unknown",
+      "unsafe",
+      "wrong",
+      "invalid",
+      "pool",
+    ]) {
+      writeFileSync(mode, failure);
+      expect(() => channel.select(a)).toThrow();
+      expect(readFileSync(selection)).toEqual(before);
+    }
+    writeFileSync(mode, "idle");
+    channel.select(a);
+    expect(channel.state.selected).toBe(a);
+    expect(JSON.parse(readFileSync(calls, "utf8"))).toEqual(
+      [b, a].map((name) =>
+        join(channel.root, "versions", name, "bundle/hack-vmm")
+      )
+    );
+    channel.select(b);
+    expect(channel.state.selected).toBe(b);
+    expect(readFileSync(join(projects, "marker"), "utf8")).toBe("retained");
+    const after = readFileSync(selection);
+    unlinkSync(join(channel.root, "versions", a, "bundle/hack-vmm"));
+    expect(() => channel.select(a)).toThrow();
+    expect(readFileSync(selection)).toEqual(after);
   }
 );
 

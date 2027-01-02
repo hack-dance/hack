@@ -905,12 +905,24 @@ test(
       global: { PLAIN: "plain" },
       api: { API_TOKEN: { ref: REFERENCE } },
     });
-    // A stand-in engine that only records how it was called, and lists no
-    // variable when asked which ones the Compose model uses.
+    // Skip Compose option values so paths and profile names cannot be
+    // mistaken for commands. The model probe reports no variables.
     const engineLog = resolve(project.root, "engine-calls.log");
     await writeFile(
       resolve(project.fakeBin, "docker"),
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${engineLog}"\ncase " $* " in *" config "*) echo '{}' ;; esac\nexit 0\n`
+      `#!/bin/sh
+if [ "$1" = compose ]; then
+  shift
+  while [ "$#" -ge 2 ]; do
+    case "$1" in
+      --project-directory|--profile|-f|--file|-p|--project-name|--env-file) shift 2 ;;
+      *) break ;;
+    esac
+  done
+fi
+printf '%s\\n' "$1" >> "${engineLog}"
+if [ "$1" = config ]; then echo '{}'; fi
+`
     );
     await chmod(resolve(project.fakeBin, "docker"), 0o755);
     await writeFile(
@@ -947,11 +959,13 @@ test(
       expect(await tree(project.projectRoot)).toEqual(before);
     }
 
-    // The engine was never asked to create, start or run anything.
-    const calls = (await Bun.file(engineLog).exists())
-      ? await readFile(engineLog, "utf8")
-      : "";
-    expect(calls).not.toMatch(/\b(up|run|exec|create|start|restart)\b/);
+    // Only read-only model probes are expected before the provider fails.
+    const commands = (await Bun.file(engineLog).exists())
+      ? (await readFile(engineLog, "utf8")).trimEnd().split("\n")
+      : [];
+    for (const command of commands) {
+      expect(command).toBe("config");
+    }
     expect(await providerStarted(project)).toBe(true);
     expect(await keyExists(project)).toBe(false);
   },

@@ -243,6 +243,17 @@ function readInstalledReceipt(
   return { sha256: entry.sha256, home_owner: entry.home_owner };
 }
 
+interface VerifiedVersion {
+  readonly directory: string;
+  readonly checksum: string;
+  readonly hasVmm: boolean;
+}
+
+interface DirectInspector {
+  readonly directory: string;
+  readonly workers: readonly string[];
+}
+
 interface State {
   schema: string;
   installed: Record<string, InstalledReceipt>;
@@ -377,10 +388,7 @@ export class Channel {
    * checksum is still the one in `state`. Validations outside `lock()` never
    * fill it.
    */
-  private lockVerified: Map<
-    string,
-    { readonly directory: string; readonly checksum: string }
-  > | null = null;
+  private lockVerified: Map<string, VerifiedVersion> | null = null;
   private releaseSelectionLock: (() => void) | null = null;
   private launchLease: number | undefined;
   state: State = {
@@ -748,10 +756,7 @@ export class Channel {
       "Too many candidate versions."
     );
     const validated: Record<string, InstalledReceipt> = Object.create(null);
-    const verified = new Map<
-      string,
-      { readonly directory: string; readonly checksum: string }
-    >();
+    const verified = new Map<string, VerifiedVersion>();
     const present = new Set(readdirSync(this.path("versions")));
     const missing = new Set<string>();
     let missingSelectedOwner: string | undefined;
@@ -783,10 +788,7 @@ export class Channel {
         continue;
       }
       const checksum = receiptHash(entry);
-      verified.set(version, {
-        directory: this.verifyVersion(version, checksum, owner),
-        checksum,
-      });
+      verified.set(version, this.verifyVersion(version, checksum, owner));
       validated[version] = entry;
     }
     for (const key of ["selected", "previous"]) {
@@ -946,7 +948,11 @@ export class Channel {
         "Candidate home identity changed."
       );
     }
-    return directory;
+    return {
+      directory,
+      checksum,
+      hasVmm: Object.hasOwn(verified.manifest, "hack-vmm"),
+    };
   }
   private homeOwner(version: string): string {
     const entry = this.state.installed[version];
@@ -997,14 +1003,18 @@ export class Channel {
       HACK_HOME: this.path(`versions/${this.homeOwner(version)}/cli-home`),
     };
   }
-  requireQuiescent(version: string | null, managerUpgrade = false) {
+  requireQuiescent(
+    version: string | null,
+    managerUpgrade = false,
+    directInspector?: string
+  ) {
     if (version === null) {
       return;
     }
-    this.validate(managerUpgrade);
+    const verified = this.validate(managerUpgrade);
     const entry = this.state.installed[version];
     requireThat(entry, "Unknown candidate version.");
-    const directory = this.verifyVersion(
+    const { directory } = this.verifyVersion(
       version,
       receiptHash(entry),
       this.homeOwner(version)
@@ -1019,6 +1029,28 @@ export class Channel {
     // not touch. Destructive operations still hold the exclusive lifetime lock.
     if (composeOnly(this.platform)) {
       return;
+    }
+    // validate() checked every installed payload against its receipt. Check the
+    // peer's signature before executing it, just as we do for this version.
+    let inspector: DirectInspector | undefined;
+    if (directInspector) {
+      const peer = verified.get(directInspector);
+      const home = this.nativeHome(version);
+      requireThat(
+        peer && this.nativeHome(directInspector) === home,
+        "The Direct inspector must share the selected home."
+      );
+      if (peer.directory !== directory) {
+        this.signatures(join(peer.directory, "bundle"));
+      }
+      if (peer.hasVmm) {
+        // Retained versions can predate Direct. Omit only payloads whose
+        // verified manifest contains no worker. A missing listed file fails validation.
+        const workers = this.newestVersions()
+          .filter((v) => this.nativeHome(v) === home && verified.get(v)?.hasVmm)
+          .map((v) => this.path(`versions/${v}/bundle/hack-vmm`));
+        inspector = { directory: peer.directory, workers };
+      }
     }
     for (const action of ["status", "down", "status"]) {
       const result = Bun.spawnSync(
@@ -1050,15 +1082,23 @@ export class Channel {
         "Candidate runtime is active or ambiguous; selection preserved."
       );
       if (status.phase === "uninitialized") {
-        this.requireSetupOnlyHome(directory, this.nativeHome(version));
+        this.requireUninitializedHome(
+          directory,
+          this.nativeHome(version),
+          inspector
+        );
       }
       this.validate(managerUpgrade);
     }
   }
-  /** Setup artifacts alone own no VM. Unknown uninitialized state remains a
-   * refusal, including old executors that cannot prove the setup-only predicate.
+  /** An unused pool is consistent with either setup alone or Direct VMs.
+   * Never infer project inactivity from the pool's phase.
    */
-  private requireSetupOnlyHome(directory: string, home: string) {
+  private requireUninitializedHome(
+    directory: string,
+    home: string,
+    directInspector?: DirectInspector
+  ) {
     if (readdirSync(home).length === 0) {
       return;
     }
@@ -1095,9 +1135,67 @@ export class Channel {
       );
     }
     const report = object(inspection);
+    if (
+      directInspector &&
+      report.protocol_version === 1 &&
+      report.setup_only === false &&
+      report.direct_projects === true &&
+      report.supported_host === true &&
+      (report.state === "ready" || report.state === "partial_resumable") &&
+      lexists(join(home, ".hack-local/direct/projects"))
+    ) {
+      this.requireIdleDirect(home, directInspector);
+      return;
+    }
     requireThat(
       report.protocol_version === 1 && report.setup_only === true,
       "Uninitialized home contains runtime or unknown state; inspect it through its owning CLI."
+    );
+  }
+  /** During a same-home switch the old executor can recognize Direct but
+   * cannot attest to a stopped inventory. Use the newer verified peer for
+   * that proof only. Both executors must still pass every pool check.
+   */
+  private requireIdleDirect(
+    home: string,
+    { directory, workers }: DirectInspector
+  ) {
+    const result = Bun.spawnSync(
+      [
+        join(directory, "bundle/hack-native"),
+        "--candidate-root",
+        home,
+        "direct-vmm",
+        "inspect-idle",
+        "--json",
+      ],
+      {
+        env: childSetupInspectionEnvironment(),
+        stdin: Buffer.from(JSON.stringify(workers)),
+        stdout: "pipe",
+        stderr: "ignore",
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+      }
+    );
+    const refusal =
+      "Cannot verify that all Direct projects stopped. Keep the native home intact. Check the retained manager and both CLI versions before retrying.";
+    requireThat(
+      result.exitCode === 0 && result.stdout.length <= 1024 * 1024,
+      refusal
+    );
+    let value: unknown;
+    try {
+      value = JSON.parse(result.stdout.toString());
+    } catch {
+      throw new Error(refusal);
+    }
+    const proof = object(value);
+    requireThat(
+      proof.protocol_version === 1 &&
+        proof.home === home &&
+        proof.direct_idle === true,
+      refusal
     );
   }
   private presentSelection() {
@@ -1118,9 +1216,19 @@ export class Channel {
   }
   select(version: string | null) {
     const current = this.presentSelection();
-    this.requireQuiescent(this.selectedExecutor());
+    // Only a switch between two present versions of the same home may
+    // use Direct evidence. Never apply it to uninstall, deselection or repair.
+    const inspector =
+      current &&
+      version &&
+      current !== version &&
+      Object.hasOwn(this.state.installed, version) &&
+      this.nativeHome(current) === this.nativeHome(version)
+        ? [current, version].sort(compareCandidateVersions)[1]
+        : undefined;
+    this.requireQuiescent(this.selectedExecutor(), false, inspector);
     if (version !== null) {
-      this.requireQuiescent(version);
+      this.requireQuiescent(version, false, inspector);
     }
     this.validate();
     requireThat(
@@ -1420,7 +1528,7 @@ export class Channel {
   ): string {
     const path = this.path(`versions/${version}/.receipt.json`);
     const sha256 = digest(path);
-    const directory = this.verifyVersion(version, sha256, expectedOwner);
+    const { directory } = this.verifyVersion(version, sha256, expectedOwner);
     const actual = privateJson(path);
     const expected = privateJson(join(installation, ".receipt.json"));
     if (expectedOwner === version) {
@@ -1687,7 +1795,8 @@ export class Channel {
     const directory =
       verified?.checksum === checksum
         ? verified.directory
-        : this.verifyVersion(version, checksum, this.homeOwner(version));
+        : this.verifyVersion(version, checksum, this.homeOwner(version))
+            .directory;
     this.signatures(join(directory, "bundle"));
     const features = launcherFeatures(directory);
     if (backend === "native" && !nativeCommand && features.selection) {

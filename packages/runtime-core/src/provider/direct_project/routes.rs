@@ -43,6 +43,10 @@ fn root(candidate: &Candidate) -> PathBuf {
     candidate.state_root.join("direct/routes")
 }
 
+pub(super) fn vacant(candidate: &Candidate) -> Result<bool, CandidateError> {
+    Ok(load(candidate)?.is_empty())
+}
+
 fn load(candidate: &Candidate) -> Result<Claims, CandidateError> {
     let dir = root(candidate);
     state::check_private_directory(&dir)?;

@@ -412,6 +412,67 @@ test("compose stack adapter: missing file is no; unreadable file, failed or time
   }
 });
 
+test("a stack is up only when every listed container is up and its required service is listed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hack-observe-required-"));
+  const ps = (...rows: readonly (readonly [string, string])[]) =>
+    rows
+      .map(([service, status]) =>
+        JSON.stringify({ Service: service, Name: service, Status: status })
+      )
+      .join("\n");
+  try {
+    const file = join(dir, "docker-compose.yml");
+    await writeFile(file, "services: {}\n");
+    for (const [stdout, expected] of [
+      [ps(["caddy", "Up 2 hours"]), true],
+      [ps(["caddy", "Up 2 hours (healthy)"], ["coredns", "Up 2 hours"]), true],
+      [ps(["caddy", "Up Less than a second (health: starting)"]), true],
+      [ps(["caddy", "running"]), true],
+      // Caddy stopped or removed: Compose leaves it out.
+      [ps(["coredns", "Up 2 hours"]), false],
+      [ps(["caddy-helper", "Up 2 hours"]), false],
+      ["", false],
+      // Listed, but not serving.
+      [ps(["caddy", "Up 2 hours (Paused)"]), false],
+      [ps(["caddy", "Up 2 hours (unhealthy)"]), false],
+      [ps(["caddy", "Restarting (1) 5 seconds ago"]), false],
+      [ps(["caddy", "Exited (1) 2 hours ago"]), false],
+      [ps(["caddy", "Created"]), false],
+      [ps(["caddy", "not running"]), false],
+      [ps(["caddy", "updating"]), false],
+      [ps(["caddy", "up-to-date"]), false],
+      [ps(["caddy", "running: false"]), false],
+      [ps(["caddy", ""]), false],
+      [ps(["caddy", "Up 2 hours"], ["coredns", "Up 1 hour (Paused)"]), false],
+      // Unreadable output is still not an answer.
+      [`${ps(["coredns", "Up 2 hours"])}\nnot JSON`, "unknown"],
+    ] as const) {
+      const spy = fakeExec(() => ({ exitCode: 0, stdout }));
+      try {
+        const { ok } = await observeComposeStack({
+          composeFile: file,
+          requiredService: "caddy",
+        });
+        expect({ stdout, ok }).toEqual({ stdout, ok: expected });
+      } finally {
+        spy.mockRestore();
+      }
+    }
+    // The logging stack names no required service.
+    const logging = fakeExec(() => ({
+      exitCode: 0,
+      stdout: ps(["loki", "Up 2 hours"], ["grafana", "Up 2 hours"]),
+    }));
+    try {
+      expect((await observeComposeStack({ composeFile: file })).ok).toBe(true);
+    } finally {
+      logging.mockRestore();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("networks and proxy adapters keep a failed read unknown", async () => {
   const names = ["hack-dev", "hack-logging"];
   for (const [result, expected] of [
@@ -1064,6 +1125,14 @@ async function installFakeTools(
               'case "$1" in',
               '  info) echo "29.0.0" ;;',
               '  network) printf \'%s\\n\' \'{"Name":"hack-dev","ID":"a","Driver":"bridge","Scope":"local"}\' \'{"Name":"hack-logging","ID":"b","Driver":"bridge","Scope":"local"}\' ;;',
+              // `compose -f <stack>/docker-compose.yml ps`: that stack's rows,
+              // when the test wrote any (Docker omits stopped containers).
+              '  compose) rows="${3%/*}/ps.jsonl"; if [ -f "$rows" ]; then /bin/cat "$rows"; fi ;;',
+              // One record per id; the address is right for either service.
+              "  inspect) shift; sep=; printf '['; for id; do",
+              '    case "$id" in cadd*) name=caddy; ip=172.30.0.2 ;; *) name=coredns; ip=172.30.0.53 ;; esac',
+              `    printf '%s{"Name":"/%s-1","Config":{"Labels":{"com.docker.compose.service":"%s"}},"State":{"Running":true,"Restarting":false,"Paused":false},"NetworkSettings":{"Networks":{"hack-dev":{"IPAddress":"%s"}}}}' "$sep" "$name" "$name" "$ip"; sep=,`,
+              "    done; echo ']' ;;",
               "  *) : ;;",
               "esac",
               "exit 0",
@@ -1098,13 +1167,18 @@ async function installFakeTools(
   }
 }
 
-async function runObserve(base: string): Promise<{
+async function runObserve(
+  base: string,
+  flags: readonly string[] = ["--json", "--observe"]
+): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
   readonly spawned: readonly (readonly string[])[];
 }> {
   const home = join(base, "home");
   const spawnLog = join(base, "spawn.jsonl");
+  // Only this run's children, when a test runs the CLI more than once.
+  await rm(spawnLog, { force: true });
   const proc = Bun.spawn(
     [
       process.execPath,
@@ -1113,8 +1187,7 @@ async function runObserve(base: string): Promise<{
       ENTRYPOINT,
       "global",
       "status",
-      "--json",
-      "--observe",
+      ...flags,
     ],
     {
       cwd: home,
@@ -1218,6 +1291,106 @@ test(
         (argv) => argv[1] === "compose" && argv.includes("ps")
       )
     ).toBe(true);
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+const psRow = (service: string, status: string) =>
+  JSON.stringify({
+    ID: service === "caddy" ? "cadd00" : "c0de00",
+    Service: service,
+    Name: `${service}-1`,
+    Status: status,
+  });
+
+test(
+  "the CLI never reports a proxy whose Caddy is stopped as healthy, in either status mode",
+  async () => {
+    const base = requireRoot();
+    await installFakeTools(base, "up");
+    const hackHome = join(base, "home", ".hack");
+    const caddyDir = join(hackHome, "caddy");
+    await mkdir(caddyDir, { recursive: true });
+    await writeFile(join(caddyDir, "docker-compose.yml"), "services: {}\n");
+    const loggingDir = join(hackHome, "logging");
+    await mkdir(loggingDir, { recursive: true });
+    await writeFile(join(loggingDir, "docker-compose.yml"), "services: {}\n");
+    await writeFile(
+      join(loggingDir, "ps.jsonl"),
+      `${psRow("loki", "Up 2 hours")}\n`
+    );
+    const read = async (rows: readonly string[], logging: boolean) => {
+      await writeFile(join(caddyDir, "ps.jsonl"), `${rows.join("\n")}\n`);
+      await writeFile(
+        join(hackHome, "hack.config.json"),
+        `${JSON.stringify({ logging: { enabled: logging } })}\n`
+      );
+      const observed = await runObserve(base);
+      // With logging off, Docker is also asked for leftover containers.
+      expect(observed.spawned.filter((argv) => !allowed(argv))).toEqual(
+        logging
+          ? []
+          : [
+              [
+                "docker",
+                "ps",
+                "--filter",
+                "label=com.docker.compose.project=hack-logging",
+                "--format",
+                '{{.ID}}\t{{.Label "com.docker.compose.project.working_dir"}}',
+              ],
+            ]
+      );
+      expect(observed.exitCode).toBe(0);
+      const plain = await runObserve(base, ["--json"]);
+      expect(plain.exitCode).toBe(0);
+      return [
+        machineData(observed.stdout, "hack.global-status.observe.v1"),
+        JSON.parse(plain.stdout),
+      ] as readonly {
+        readonly caddy: {
+          readonly ok: unknown;
+          readonly error: unknown;
+          readonly services: readonly { readonly service: string }[];
+        };
+        readonly logging: { readonly ok: unknown };
+        readonly proxy_network: { readonly ok: unknown };
+        readonly summary: Record<string, unknown>;
+      }[];
+    };
+    // `compose ps` omits the stopped Caddy: only CoreDNS is listed.
+    for (const report of await read([psRow("coredns", "Up 2 hours")], true)) {
+      expect(report.caddy.services.map((row) => row.service)).toEqual([
+        "coredns",
+      ]);
+      expect(report.caddy.ok).toBe(false);
+      expect(report.caddy.error).toBeNull();
+      expect(report.summary.caddy_ok).toBe(false);
+      // CoreDNS is on its network, so only `caddy` shows the problem.
+      expect(report.proxy_network.ok).toBe(true);
+      expect(report.summary.ok).toBe(false);
+    }
+    // Controls: the full stack, and Caddy on its own with logging off.
+    for (const [rows, logging] of [
+      [
+        [
+          psRow("caddy", "Up 2 hours (healthy)"),
+          psRow("coredns", "Up 2 hours"),
+        ],
+        true,
+      ],
+      [[psRow("caddy", "Up 2 hours")], false],
+    ] as const) {
+      const [observed, plain] = await read(rows, logging);
+      expect(observed?.summary.caddy_ok).toBe(true);
+      expect(plain?.summary.caddy_ok).toBe(true);
+      expect(observed?.logging.ok).toBe(true);
+      expect(plain?.logging.ok).toBe(true);
+      expect(observed?.proxy_network.ok).toBe(true);
+      // The observe summary also depends on this host's DNS; the plain one
+      // does not.
+      expect(plain?.summary.ok).toBe(true);
+    }
   },
   CLI_TEST_TIMEOUT_MS
 );

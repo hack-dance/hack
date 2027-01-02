@@ -27,6 +27,8 @@ use std::{
 pub mod attach;
 #[cfg(feature = "native-config-plan")]
 pub mod authored;
+mod idle;
+pub use idle::inspect_idle;
 pub(super) mod images;
 mod ownership;
 mod plan;

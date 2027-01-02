@@ -9,7 +9,8 @@ export function fixtureArchive(
   version = "5.0.0-next.1",
   nativeScript = "fixture-native",
   launcherScript = "fixture-launcher",
-  cliScript = "fixture-cli"
+  cliScript = "fixture-cli",
+  options: { readonly vmm?: boolean } = {}
 ) {
   const bundle = join(root, `bundle-${version}`);
   mkdirSync(bundle, { mode: 0o700 });
@@ -28,6 +29,20 @@ export function fixtureArchive(
       platform: "darwin-arm64",
     }),
   };
+  if (options.vmm) {
+    for (const name of [
+      "hack-vmm",
+      "hack-image-store",
+      "hack-vm-agent",
+      "libkrun.dylib",
+      "libkrunfw.5.dylib",
+      "storage-template.ext4.zst",
+      "overlay-template.ext4.zst",
+      "agent-rootfs.tar.gz",
+    ]) {
+      files[name] = Buffer.from(`fixture-${name}`);
+    }
+  }
   const checksums = Object.entries(files)
     .map(([name, bytes]) => `${hash(bytes)}  ${name}\n`)
     .join("");

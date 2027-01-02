@@ -298,11 +298,12 @@ import {
   observeGlobalStatus,
 } from "./global-status-observe.ts";
 import {
+  composeServicesUp,
   DOCKER_READ_TIMEOUT_MS,
-  isServiceRunning,
   observeComposeStack,
   observeNetworks,
   observeProxyNetwork,
+  PROXY_REQUIRED_SERVICE,
   stackProblem,
 } from "./global-status-observe-host.ts";
 
@@ -3651,7 +3652,10 @@ async function globalStatusObserve(): Promise<number> {
         timeoutMs: DOCKER_PROBE_TIMEOUT_MS,
       }),
     readCaddy: async () =>
-      await observeComposeStack({ composeFile: paths.caddyCompose }),
+      await observeComposeStack({
+        composeFile: paths.caddyCompose,
+        requiredService: PROXY_REQUIRED_SERVICE,
+      }),
     readLogging: async () =>
       (await resolveGlobalLogging({ loggingCompose: paths.loggingCompose }))
         .enabled
@@ -3723,7 +3727,8 @@ async function globalStatus(opts: { readonly json: boolean }): Promise<number> {
     caddyProblem
       ? null
       : inspectProxyNetwork({ composeFile: paths.caddyCompose });
-  const readCaddy = () => readComposeStatus(paths.caddyCompose, caddyProblem);
+  const readCaddy = () =>
+    readComposeStatus(paths.caddyCompose, caddyProblem, PROXY_REQUIRED_SERVICE);
   const readLogging = async () =>
     await readComposeStatus(
       paths.loggingCompose,
@@ -3974,7 +3979,8 @@ type GatewayTokenPayload = {
 
 async function readComposeStatus(
   composeFile: string,
-  problem: { readonly error: string } | null
+  problem: { readonly error: string } | null,
+  requiredService?: string
 ): Promise<ComposeStatusGroup> {
   if (problem) {
     return { ok: false, error: problem.error, services: [] };
@@ -4002,10 +4008,11 @@ async function readComposeStatus(
     status: getString(entry, "Status") ?? "",
     ports: getString(entry, "Ports") ?? "",
   }));
-  const ok =
-    services.length > 0 &&
-    services.every((service) => isServiceRunning(service.status));
-  return { ok, error: null, services };
+  return {
+    ok: composeServicesUp({ services, requiredService }),
+    error: null,
+    services,
+  };
 }
 
 async function readNetworksStatus(

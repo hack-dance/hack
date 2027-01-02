@@ -491,7 +491,7 @@ fn owner_running(config: &Configuration, home: &Path) -> Result<bool, CandidateE
 ///
 /// Residual: a legacy CLI that ignores the admission lock could start an owner after
 /// this check; current-source starts are excluded by the admission lock held here.
-fn prove_quiescence(
+pub(super) fn prove_quiescence(
     config: &Configuration,
     home: &Path,
     socket: Option<&Path>,

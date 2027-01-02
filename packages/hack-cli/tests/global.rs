@@ -372,17 +372,25 @@ case "$1" in
         case "$3" in
           */logging/*) printf '%s\n' '{"ID":"bbb","Service":"loki","Name":"logs","Status":"Running"}' ;;
           *)
+            case "$SCENARIO" in
+                caddy-stopped) echo '{"ID":"ccc","Service":"coredns","Status":"Up 4 seconds","Name":"dns"}'; exit 0 ;;
+                paused) echo '{"ID":"aaa","Service":"caddy","Status":"Up 4 seconds (Paused)","Name":"edge"}'; exit 0 ;;
+                unhealthy) echo '{"ID":"aaa","Service":"caddy","Status":"Up 4 seconds (unhealthy)","Name":"edge"}'; exit 0 ;;
+            esac
             echo '{"ID":"aaa","Service":"caddy","Status":"Up 4 seconds","Name":"edge","Ports":"80/tcp"}'
             if [ "$SCENARIO" = malformed ]; then echo '{invalid}'; fi ;;
         esac ;;
     inspect)
         case "$SCENARIO" in
             short) echo '[]' ;;
+            caddy-stopped) echo '[{"Id":"ccc","Name":"/dns","Config":{"Labels":{"com.docker.compose.service":"coredns"}},"State":{"Running":true,"Restarting":false,"Paused":false},"NetworkSettings":{"Networks":{"hack-dev":{"IPAddress":"172.30.0.53"}}}}]' ;;
             partial) echo '[{"Config":{"Labels":{"com.docker.compose.service":"caddy"}}}]' ;;
             *)
                 address=172.30.0.2
                 if [ "$SCENARIO" = drift ];then address=192.0.2.21;fi
-                printf '[{"Id":"aaa","Name":"/edge","Config":{"Labels":{"com.docker.compose.service":"caddy"}},"State":{"Running":true,"Restarting":false,"Paused":false},"NetworkSettings":{"Networks":{"hack-dev":{"IPAddress":"%s"}}}}]\n' "$address"
+                paused=false
+                if [ "$SCENARIO" = paused ];then paused=true;fi
+                printf '[{"Id":"aaa","Name":"/edge","Config":{"Labels":{"com.docker.compose.service":"caddy"}},"State":{"Running":true,"Restarting":false,"Paused":%s},"NetworkSettings":{"Networks":{"hack-dev":{"IPAddress":"%s"}}}}]\n' "$paused" "$address"
                 ;;
         esac ;;
     network)
@@ -501,6 +509,13 @@ fn observe_never_boots_or_upgrades_unknown_evidence_to_healthy() {
         assert_eq!(valid["summary"][key], true, "{valid}");
     }
     assert_eq!(valid["summary"]["ok"], "unknown");
+    for scenario in ["caddy-stopped", "paused", "unhealthy"] {
+        let report = read(scenario);
+        assert_eq!(report["summary"]["caddy_ok"], false, "{scenario}");
+        assert_eq!(report["summary"]["ok"], false, "{scenario}");
+        assert_eq!(report["caddy"]["services"].as_array().unwrap().len(), 1);
+        assert!(report["caddy"]["error"].is_null());
+    }
     assert_eq!(read("malformed")["caddy"]["ok"], "unknown");
     for scenario in ["malformed", "short", "partial"] {
         assert_eq!(read(scenario)["proxy_network"]["ok"], "unknown");
@@ -534,6 +549,9 @@ fn compare_full_observe_envelopes_for_partial_and_stopped_stacks() {
     assert!(path.is_absolute() && path.is_file());
     for scenario in [
         "valid",
+        "caddy-stopped",
+        "paused",
+        "unhealthy",
         "stopped",
         "expired",
         "malformed",

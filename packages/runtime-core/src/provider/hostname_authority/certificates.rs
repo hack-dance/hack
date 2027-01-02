@@ -66,6 +66,14 @@ fn read(root: &Path) -> Result<Record, CandidateError> {
     }
     Ok(record)
 }
+/// Read the Direct ledger under the caller's existing admission lock.
+pub(in crate::provider) fn check_retained(root: &Path, owner: &str) -> Result<(), CandidateError> {
+    if read(root)?.owner != owner {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 fn write(root: &Path, value: &Record) -> Result<(), CandidateError> {
     if serde_json::to_vec_pretty(value)
         .map_err(|_| refused())?

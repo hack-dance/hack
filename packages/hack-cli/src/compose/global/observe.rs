@@ -53,6 +53,15 @@ fn value<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default()
 }
 
+/// Docker's status text for a container that is up: `Up` or `Up ...` (or
+/// `running`, from older Compose), not marked paused or unhealthy. A
+/// healthcheck that is still starting counts as up.
+fn is_up(status: &str) -> bool {
+    let status = status.to_lowercase();
+    let up = matches!(status.split(' ').next(), Some("up" | "running"));
+    up && !status.contains("(paused)") && !status.contains("(unhealthy)")
+}
+
 fn missing(error: &str) -> Value {
     json!({"ok":UNKNOWN,"error":error,"services":[]})
 }
@@ -187,14 +196,14 @@ impl Client<'_> {
                 network,
             );
         };
-        (Self::services(&rows), network)
+        (Self::services(dir, &rows), network)
     }
-    fn services(rows: &[Value]) -> Value {
+    /// `compose ps` leaves stopped containers out, so the proxy stack is up
+    /// only when Caddy, which serves the routes, is among the rows.
+    fn services(dir: &str, rows: &[Value]) -> Value {
         let ok = !rows.is_empty()
-            && rows.iter().all(|r| {
-                let status = value(r, "Status").to_lowercase();
-                status.contains("up") || status.contains("running")
-            });
+            && rows.iter().all(|r| is_up(value(r, "Status")))
+            && (dir != "caddy" || rows.iter().any(|r| value(r, "Service") == "caddy"));
         let services=rows.iter().map(|r|json!({"service":value(r,"Service"),"name":value(r,"Name"),"status":value(r,"Status"),"ports":value(r,"Ports")})).collect::<Vec<_>>();
         json!({"ok":ok,"error":null,"services":services})
     }
